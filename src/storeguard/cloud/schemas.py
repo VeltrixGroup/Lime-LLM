@@ -90,21 +90,62 @@ def camera_ip(source: str) -> str:
         return ""
 
 
-def build_camera_source(ip: str, defaults: CameraDefaults | None) -> str:
-    """Build an RTSP URL for a bare ``ip`` using a tenant's saved camera defaults.
-
-    Lets "add camera" take just an IP address: the username, password, port,
-    and stream path are filled in from the tenant's :class:`CameraDefaults`
-    (or from Hikvision's own out-of-the-box values, if the tenant never set
-    any) instead of being retyped into a full URL every time.
-    """
-    port = defaults.port if defaults else 554
-    path = normalize_stream_path(defaults.stream_path if defaults else "")
-    username = defaults.username.strip() if defaults else ""
-    password = defaults.password.strip() if defaults else ""
+def rtsp_source(ip: str, port: int, path: str, username: str = "", password: str = "") -> str:
+    """``rtsp://user:pass@ip:port/path`` with the login URL-encoded."""
     auth = f"{quote(username, safe='')}:{quote(password, safe='')}@" if username else ""
     host = f"[{ip}]" if ":" in ip else ip  # IPv6 needs brackets in a URL
-    return f"rtsp://{auth}{host}:{port}{path}"
+    return f"rtsp://{auth}{host}:{port}{normalize_stream_path(path)}"
+
+
+def camera_login(username: str, password: str, defaults: CameraDefaults | None) -> tuple[str, str]:
+    """The login a camera uses: its own if it has one, else the store's shared one."""
+    if username.strip():
+        return username.strip(), password
+    if defaults is None:
+        return "", ""
+    # A row created in this request has its column defaults only after a flush.
+    return (defaults.username or "").strip(), (defaults.password or "").strip()
+
+
+def build_camera_source(
+    ip: str,
+    defaults: CameraDefaults | None,
+    *,
+    port: int | None = None,
+    stream_path: str = "",
+    username: str = "",
+    password: str = "",
+) -> str:
+    """RTSP URL of a Hikvision-style camera: its IP plus port, path and login.
+
+    Each of port, stream path and login is this camera's own if given, else
+    the tenant's saved :class:`CameraDefaults` (or Hikvision's out-of-the-box
+    values if the tenant never set any) — so "add camera" can take just an IP.
+    """
+    user, pw = camera_login(username, password, defaults)
+    return rtsp_source(
+        ip,
+        port or (defaults.port if defaults else 554),
+        stream_path.strip() or (defaults.stream_path if defaults else ""),
+        user,
+        pw,
+    )
+
+
+def with_login(source: str, username: str, password: str) -> str:
+    """``source`` with its login replaced (or removed when ``username`` is empty)."""
+    try:
+        parts = urlsplit(source)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return source
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc += f":{port}"
+    if username:
+        netloc = f"{quote(username, safe='')}:{quote(password, safe='')}@{netloc}"
+    return parts._replace(netloc=netloc).geturl()
 
 
 def _validate_points(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -257,59 +298,127 @@ class ZoneOut(BaseModel):
     points: list[tuple[float, float]]
 
 
-class CameraIn(BaseModel):
-    """Create a camera (optionally with inline zones).
+CAMERA_KINDS = ("hikvision", "onvif", "rtsp")
 
-    Either ``source`` (a full rtsp://... URL) or ``ip`` may be
-    given. ``ip`` is combined with the tenant's saved :class:`CameraDefaults`
-    (see :func:`build_camera_source`) so adding a camera doesn't require
-    typing a full URL — only the device's IP. ``name`` defaults to the IP (or
-    the source's host) when left blank.
-    """
 
-    name: str = Field(default="", max_length=120)
+class _CameraConnection(BaseModel):
+    """How to reach a camera — shared by create, check and (all optional) update."""
+
+    #: "hikvision" (IP + port + path), "onvif" (ask the camera) or "rtsp"
+    #: (a ready link in ``source``). Default: "rtsp" if a source is given,
+    #: else "hikvision".
+    kind: str | None = None
     source: str | None = Field(default=None, max_length=1024)
     ip: str | None = Field(default=None, max_length=64)
-    process_every: int = Field(default=1, ge=1, le=100)
-    enabled: bool = True
-    zones: list[ZoneIn] = Field(default_factory=list)
+    #: Hikvision RTSP port / stream path; empty = the shared ones.
+    port: int | None = Field(default=None, ge=1, le=65535)
+    stream_path: str | None = Field(default=None, max_length=200)
+    #: ONVIF port (empty = 80) and stream ("main" or "sub").
+    onvif_port: int | None = Field(default=None, ge=1, le=65535)
+    stream: str | None = None
+    #: This camera's own login (empty = the shared login).
+    username: str | None = Field(default=None, max_length=120)
+    #: Its password; empty keeps the stored one.
+    password: str | None = Field(default=None, max_length=200)
+
+    @field_validator("kind")
+    @classmethod
+    def _kind(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip().lower()
+        if value not in CAMERA_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(CAMERA_KINDS)}")
+        return value
+
+    @field_validator("stream")
+    @classmethod
+    def _stream(cls, value: str | None) -> str | None:
+        if value is not None and value not in ("main", "sub"):
+            raise ValueError("stream must be main or sub")
+        return value
 
     @field_validator("source")
     @classmethod
     def _src(cls, value: str | None) -> str | None:
-        return _validate_source(value) if value else value
-
-    @field_validator("ip")
-    @classmethod
-    def _ip(cls, value: str | None) -> str | None:
-        return _validate_ip(value) if value else value
-
-    @model_validator(mode="after")
-    def _require_source_or_ip(self) -> "CameraIn":
-        if not self.source and not self.ip:
-            raise ValueError("either source or ip is required")
-        return self
-
-
-class CameraUpdate(BaseModel):
-    """Patch a camera; every field is optional."""
-
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    source: str | None = Field(default=None, max_length=1024)
-    #: Change the camera's IP; the RTSP URL is rebuilt from the saved defaults.
-    ip: str | None = Field(default=None, max_length=64)
-    process_every: int | None = Field(default=None, ge=1, le=100)
-    enabled: bool | None = None
-
-    @field_validator("source")
-    @classmethod
-    def _src(cls, value: str | None) -> str | None:
-        return _validate_source(value) if value is not None else value
+        return _validate_source(value) if value else None
 
     @field_validator("ip")
     @classmethod
     def _ip(cls, value: str | None) -> str | None:
         return _validate_ip(value) if value else None
+
+    @field_validator("stream_path")
+    @classmethod
+    def _path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_stream_path(value) if value.strip() else ""
+
+    @field_validator("username")
+    @classmethod
+    def _user(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
+
+
+class CameraIn(_CameraConnection):
+    """Create a camera (optionally with inline zones).
+
+    A Hikvision or ONVIF camera needs only its ``ip``: port, stream path and
+    login default to the tenant's saved :class:`CameraDefaults` (see
+    :func:`build_camera_source`); give ``username``/``password`` when this
+    camera's login differs. An "rtsp" camera takes a full ``source`` link.
+    ``name`` defaults to the IP (or the source's host) when left blank.
+    """
+
+    name: str = Field(default="", max_length=120)
+    process_every: int = Field(default=1, ge=1, le=100)
+    enabled: bool = True
+    zones: list[ZoneIn] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_source_or_ip(self) -> "CameraIn":
+        if self.kind is None:
+            self.kind = "rtsp" if self.source else "hikvision"
+        if self.kind == "rtsp" and not self.source:
+            raise ValueError("a camera added by link needs source (rtsp://...)")
+        if self.kind in ("hikvision", "onvif") and not self.ip:
+            if not self.source:
+                raise ValueError("either source or ip is required")
+            self.kind = "rtsp"  # old clients: a source with a kind left at its default
+        return self
+
+
+class CameraCheck(_CameraConnection):
+    """Check a connection before (or without) saving: the add/edit form's fields.
+
+    ``camera_id``: the camera being edited — its stored password is used when
+    the form leaves the password empty.
+    """
+
+    camera_id: str | None = None
+
+    @model_validator(mode="after")
+    def _require_target(self) -> "CameraCheck":
+        if self.kind is None:
+            self.kind = "rtsp" if self.source else "hikvision"
+        if self.kind == "rtsp" and not self.source and not self.camera_id:
+            raise ValueError("source is required")
+        if self.kind in ("hikvision", "onvif") and not self.ip and not self.camera_id:
+            raise ValueError("ip is required")
+        return self
+
+
+class CameraUpdate(_CameraConnection):
+    """Patch a camera; every field is optional.
+
+    Changing any connection field rebuilds the stream link (asking the camera
+    again for an ONVIF one). ``username: ""`` goes back to the shared login.
+    """
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    process_every: int | None = Field(default=None, ge=1, le=100)
+    enabled: bool | None = None
 
 
 class ZonesIn(BaseModel):
@@ -325,9 +434,26 @@ class CameraOut(BaseModel):
     label: str
     #: Camera IP/host parsed from the source ("" if it has none).
     ip: str = ""
+    kind: str = "rtsp"
+    #: This camera's own login ("" = the shared one); the password is never returned.
+    username: str = ""
+    password_set: bool = False
+    port: int | None = None
+    stream_path: str = ""
+    onvif_port: int | None = None
+    stream: str = "main"
     process_every: int
     enabled: bool
     zones: list[ZoneOut]
+
+
+class CameraCheckOut(BaseModel):
+    """Result of a connection check: how far it got, and what to do (Russian)."""
+
+    ok: bool
+    #: address | connect | rtsp | auth | path | stream | onvif | ok
+    stage: str
+    message: str
 
 
 class CamerasOut(BaseModel):

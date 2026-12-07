@@ -680,6 +680,30 @@ class DetectionSession:
                 except queue.Full:
                     pass
 
+    def _diagnose(self, problem: str, placeholder: str) -> None:
+        """Replace the generic "no video" error with the reason (in the background).
+
+        Asks the camera directly (see :mod:`storeguard.rtsp_probe`): no
+        answer, closed port, wrong login, unknown path, or a codec that can't
+        be decoded. Runs off the camera thread — it can take a few seconds —
+        and only replaces the error if the camera is still down by then.
+        """
+        if not self._is_url:
+            return
+
+        def run() -> None:
+            try:
+                from storeguard.rtsp_probe import explain
+
+                reason = self._sanitize(explain(problem, self.source))
+            except Exception:  # noqa: BLE001 — a diagnosis must never hurt the camera
+                return
+            with self._lock:
+                if self._stats.error == placeholder:
+                    self._stats.error = reason
+
+        threading.Thread(target=run, name=f"diagnose-{self.id}", daemon=True).start()
+
     def _check_offline(self, now: float, last_frame_wall: float) -> None:
         """One ``camera_offline`` incident after a minute without frames."""
         if self._offline_reported or now - last_frame_wall < _OFFLINE_AFTER_SEC:
@@ -913,6 +937,7 @@ class DetectionSession:
         got_any = False
         connect_error_set = False
         last_frame_wall = time.time()
+        last_frame_mono = play_start
 
         try:
             while not self._stop.is_set():
@@ -924,27 +949,30 @@ class DetectionSession:
                         break
                     self._check_offline(time.time(), last_frame_wall)
                     # Live stream down — wait for reconnect without ending the
-                    # session. If it never connected, surface an error so a dead
-                    # camera doesn't look like a healthy one watching an empty aisle.
+                    # session. Never connected, or no picture for a while:
+                    # surface an error so a dead camera doesn't look like a
+                    # healthy one watching an empty aisle — and find out why.
                     if (
-                        not got_any
-                        and not connect_error_set
-                        and time.monotonic() - play_start > _CONNECT_TIMEOUT_SEC
+                        not connect_error_set
+                        and time.monotonic() - last_frame_mono > _CONNECT_TIMEOUT_SEC
                     ):
+                        no_video = f"no video from {self.filename}"
                         with self._lock:
-                            self._stats.error = f"no video from {self.filename}"
+                            self._stats.error = no_video
                         connect_error_set = True
+                        self._diagnose(getattr(stream, "problem", ""), no_video)
                     if self._stop.wait(timeout=0.1):
                         break
                     continue
 
-                if not got_any and connect_error_set:
-                    # Recovered — clear the earlier "no video" error.
+                if connect_error_set:
+                    # Recovered — clear the "no video" error (or its diagnosis).
                     with self._lock:
                         self._stats.error = None
                     connect_error_set = False
                 got_any = True
                 last_frame_wall = time.time()
+                last_frame_mono = time.monotonic()
                 if self._offline_reported:
                     self._offline_reported = False
                     self.context.add_feed(f"{self.filename}: сигнал восстановлен", self.filename, COLOR_STAFF)

@@ -106,3 +106,46 @@ def test_tensorrt_failure_falls_back_to_pytorch(monkeypatch) -> None:
     eng.model, eng.runtime = _Model("x.engine"), "tensorrt"
     out = eng._run([(np.zeros((10, 10, 3), np.uint8), (0,), 0.5)])
     assert eng.runtime == "pytorch" and out[0].shape == (0, 6)
+
+
+def test_failed_build_is_not_retried_automatically(monkeypatch, tmp_path) -> None:
+    """One failure per TensorRT version: no 5-minute GPU hog on every restart."""
+    monkeypatch.setattr(opt, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(opt, "has_tensorrt", lambda: True)
+    monkeypatch.setattr(opt, "_gpu_tag", lambda: "gpu")
+    monkeypatch.setattr(opt, "_trt_version", lambda: "10.7")
+    attempts = []
+
+    def boom(*a, **k):
+        attempts.append(1)
+        raise RuntimeError("TensorRT engine build failed")
+
+    monkeypatch.setattr(opt, "_export", boom)
+    assert opt.build("yolo26m.pt", "cuda", 640, retry_failed=False) is None
+    assert "build failed" in opt.failed_before("yolo26m.pt", "cuda", 640)
+    # the app starts again: no second attempt
+    assert opt.build("yolo26m.pt", "cuda", 640, retry_failed=False) is None
+    assert len(attempts) == 1
+    started = []
+    monkeypatch.setattr(opt, "build_in_background", lambda *a: started.append(a))
+    monkeypatch.setattr(detector, "YOLO", _FakeYOLO)
+    eng = detector._DetectionEngine("yolo26m.pt", "cuda", 640, optimize="auto")
+    assert eng.runtime == "pytorch" and started == []
+
+    # `storeguard optimize` tries again, and success clears the record
+    monkeypatch.setattr(opt, "_export", lambda w, d, i, dest: dest.write_bytes(b"e") or dest)
+    monkeypatch.setattr(opt, "_check", lambda *a: None)
+    assert opt.build("yolo26m.pt", "cuda", 640) is not None
+    assert opt.failed_before("yolo26m.pt", "cuda", 640) is None
+
+
+def test_a_tensorrt_update_gets_another_try(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(opt, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(opt, "has_tensorrt", lambda: True)
+    monkeypatch.setattr(opt, "_gpu_tag", lambda: "gpu")
+    monkeypatch.setattr(opt, "_trt_version", lambda: "10.7")
+    monkeypatch.setattr(opt, "_export", lambda *a: (_ for _ in ()).throw(RuntimeError("no")))
+    opt.build("yolo26m.pt", "cuda", 640, retry_failed=False)
+    assert opt.failed_before("yolo26m.pt", "cuda", 640) is not None
+    monkeypatch.setattr(opt, "_trt_version", lambda: "10.8")
+    assert opt.failed_before("yolo26m.pt", "cuda", 640) is None

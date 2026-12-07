@@ -210,8 +210,25 @@ class Camera(Base):
         ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    #: RTSP stream URL (may embed credentials — treat as sensitive).
+    #: RTSP stream URL (may embed credentials — treat as sensitive). Made
+    #: from the fields below for "hikvision" / "onvif" cameras; typed in as
+    #: it is for "rtsp" ones. This is what detection opens.
     source: Mapped[str] = mapped_column(String(1024), nullable=False)
+    #: How ``source`` is made: "hikvision" (IP + port + stream path),
+    #: "onvif" (the camera is asked for it over ONVIF) or "rtsp" (a ready
+    #: link typed in by the owner).
+    kind: Mapped[str] = mapped_column(String(16), default="rtsp", server_default="rtsp", nullable=False)
+    #: This camera's own login. Empty: the store's shared login
+    #: (:class:`CameraDefaults`) is used, and follows it when it changes.
+    username: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    #: Write-only over the API, like the shared password.
+    password: Mapped[str] = mapped_column(String(200), default="", server_default="", nullable=False)
+    #: Hikvision: RTSP port and stream path (None / "": the shared ones).
+    port: Mapped[int | None] = mapped_column(nullable=True)
+    stream_path: Mapped[str] = mapped_column(String(200), default="", server_default="", nullable=False)
+    #: ONVIF: the camera's ONVIF (HTTP) port (None: 80) and which stream.
+    onvif_port: Mapped[int | None] = mapped_column(nullable=True)
+    stream: Mapped[str] = mapped_column(String(8), default="main", server_default="main", nullable=False)
     process_every: Mapped[int] = mapped_column(default=1, nullable=False)
     enabled: Mapped[bool] = mapped_column(default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

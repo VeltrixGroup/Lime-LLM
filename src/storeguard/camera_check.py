@@ -56,6 +56,16 @@ def _open_with_timeout(source: str, timeout: float) -> cv2.VideoCapture | None:
     return box[0] if box else None
 
 
+def _reason(source: str, fallback: str) -> str:
+    """For an RTSP camera, ask it why (wrong login, path, port...); else ``fallback``."""
+    if not source.lower().startswith("rtsp://"):
+        return fallback
+    from .rtsp_probe import handshake
+
+    result = handshake(source)
+    return fallback if result.ok else result.message
+
+
 def check_camera(
     name: str,
     source: str,
@@ -72,11 +82,11 @@ def check_camera(
     start = time.monotonic()
     cap = _open_with_timeout(source, timeout)
     if cap is None:
-        res.error = f"no answer within {timeout:.0f}s (wrong IP/port, or camera offline)"
+        res.error = _reason(source, f"no answer within {timeout:.0f}s (wrong IP/port, or camera offline)")
         return res
     try:
         if not cap.isOpened():
-            res.error = "could not open stream (wrong URL, login/password, or camera offline)"
+            res.error = _reason(source, "could not open stream (wrong URL, login/password, or camera offline)")
             return res
 
         first = None
@@ -96,7 +106,7 @@ def check_camera(
                     frames += 1
                 last_frame = frame
             elif first is None:
-                res.error = "connected, but no frames arrived"
+                res.error = "connected, but no frames arrived (H.265+ / Smart Codec? switch the camera to H.264)"
                 return res
             else:
                 break  # file ended or stream dropped mid-check

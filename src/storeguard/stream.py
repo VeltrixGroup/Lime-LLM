@@ -43,23 +43,42 @@ def min_frame_gap(max_fps: float) -> float:
     return 0.75 / max_fps if max_fps and max_fps > 0 else 0.0
 
 
-def _open_ffmpeg(source: str) -> cv2.VideoCapture:
-    """Open a network source via FFmpeg, with hardware decoding if available.
+#: How long opening a camera, and then waiting for its next frame, may take
+#: before it counts as failed. OpenCV's own default is 30 s for each, so a
+#: camera that accepted the connection but sent nothing kept its slot "busy"
+#: for half a minute per try, and the view stayed black that long.
+OPEN_TIMEOUT_SEC = 10.0
+READ_TIMEOUT_SEC = 10.0
+
+
+def _timeout_params() -> list[int]:
+    if not hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        return []
+    return [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(OPEN_TIMEOUT_SEC * 1000),
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(READ_TIMEOUT_SEC * 1000),
+    ]
+
+
+def _open_ffmpeg(source: str, hw: bool = True) -> cv2.VideoCapture:
+    """Open a network source via FFmpeg, with hardware decoding if ``hw``.
 
     A 4MP main stream costs a whole CPU core per camera to decode in
     software; ``VIDEO_ACCELERATION_ANY`` lets OpenCV use D3D11 / VAAPI / etc.
-    when the build supports it and silently falls back to software otherwise.
+    when the build supports it and falls back to software otherwise.
+
+    One attempt only: a camera that can't be opened (offline, wrong login)
+    used to be tried a second time straight away without hardware decoding,
+    which only doubled the wait — a failed open is a network or login
+    problem, not a decoder one. :class:`VideoStream` turns hardware decoding
+    off for a camera whose stream opens but never yields a picture.
     """
-    params: list[int] = []
-    if hasattr(cv2, "CAP_PROP_HW_ACCELERATION") and hasattr(cv2, "VIDEO_ACCELERATION_ANY"):
-        params = [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY]
+    params = _timeout_params()
+    if hw and hasattr(cv2, "CAP_PROP_HW_ACCELERATION") and hasattr(cv2, "VIDEO_ACCELERATION_ANY"):
+        params = [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY, *params]
     try:
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params) if params else None
+        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
     except (cv2.error, TypeError):
-        cap = None
-    if cap is None or not cap.isOpened():
-        if cap is not None:
-            cap.release()
         cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
     try:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -93,6 +112,14 @@ class VideoStream:
         self.reconnect_sec = reconnect_sec
         self._is_file = Path(source).is_file()
         self._is_rtsp = source.lower().startswith("rtsp://")
+        #: Network sources go through FFmpeg with timeouts (see _open_ffmpeg).
+        self._is_network = "://" in source and not self._is_file
+        #: Hardware decoding, until it opens a stream that yields no picture.
+        self._hw = True
+        #: The current capture has not produced a frame yet.
+        self._fresh = False
+        #: Why the source is not delivering, in plain words ("" = it is).
+        self.problem = ""
         self._min_gap = 0.0 if self._is_file else min_frame_gap(max_fps)
         #: Frames received from the source so far, the skipped ones included
         #: (so the load report can show what the camera really sends).
@@ -131,15 +158,18 @@ class VideoStream:
 
     def _open(self) -> None:
         """(Re)open the underlying capture."""
-        if self._is_rtsp:
-            self._cap = _open_ffmpeg(self.source)
+        if self._is_network:
+            self._cap = _open_ffmpeg(self.source, hw=self._hw)
         else:
             self._cap = cv2.VideoCapture(self.source)
         if not self._cap.isOpened():
             self._cap.release()
             self._cap = None
             if not self._is_file:
+                self.problem = "no_connection"
                 self._next_reconnect = time.monotonic() + self.reconnect_sec
+            return
+        self._fresh = True
 
     def read(self, timeout: float = 0.5) -> np.ndarray | None:
         """Return the next BGR frame, or ``None``.
@@ -191,12 +221,22 @@ class VideoStream:
 
         frame = self._next_frame()
         if frame is not None:
+            self._fresh = False
+            self.problem = ""
             return frame
 
         if self._is_file:
             return None  # EOF — no reconnect for files
 
         # Network read failure: drop the capture and back off before reopening.
+        if self._fresh:
+            # Opened fine, yet not a single picture: typically a codec the
+            # hardware decoder can't handle (H.265+ / Smart Codec on many
+            # Hikvision cameras). Decode this camera in software from now on.
+            self.problem = "no_frames"
+            self._hw = False
+        else:
+            self.problem = "stream_lost"
         self._cap.release()
         self._cap = None
         self._next_reconnect = time.monotonic() + self.reconnect_sec

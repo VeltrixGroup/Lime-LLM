@@ -135,7 +135,8 @@ onUnmounted(() => {
         <div v-if="sel && !sel.online" style="position: absolute; inset: 0; background: #0f0f0d; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 16px" class="text-2">
           <Icon name="nosignal" :size="40" style="color: var(--alert)" />
           <span v-if="live.state.value === 'unavailable'">Детекция не запущена. Запустите <span class="mono">make serve</span> на ПК магазина.</span>
-          <span v-else-if="sel.session?.error">Нет сигнала — {{ sel.session.error }}. Проверьте питание и сеть камеры.</span>
+          <span v-else-if="sel.session?.error && /^(no video|could not open)/.test(sel.session.error)">Нет сигнала. Проверьте питание и сеть камеры — причина появится через несколько секунд.</span>
+          <span v-else-if="sel.session?.error" style="max-width: 560px">Нет сигнала: {{ sel.session.error }}</span>
           <span v-else-if="!sel.session && sel.enabled">Камера не подключена к детекции.</span>
           <span v-else-if="!sel.enabled">Камера выключена в настройках.</span>
           <span v-else>Подключаемся…</span>
@@ -209,7 +210,7 @@ onUnmounted(() => {
             <span>КАМЕРА</span><span>ПОТОК</span><span>ЗОНЫ</span><span>СТАТУС</span><span></span></div>
           <div v-for="c in cams" :key="c.id" class="tr" style="grid-template-columns: 1.6fr 1.6fr 0.8fr 1fr 1fr">
             <span><strong>{{ c.name }}</strong> <span class="muted mono" style="font-size: 12px">{{ c.code }}</span></span>
-            <span class="muted mono" style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">{{ c.label }}</span>
+            <span class="muted mono" style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">{{ { hikvision: "Hikvision", onvif: "ONVIF", rtsp: "RTSP" }[c.kind] || "RTSP" }} · {{ c.label }}{{ c.username ? " · свой логин" : "" }}</span>
             <span class="mono">{{ c.zones.length }}</span>
             <span :style="{ color: !c.enabled ? 'var(--muted)' : c.online ? 'var(--accent)' : 'var(--alert)' }">{{ !c.enabled ? "выключена" : c.online ? "в сети" : "нет сигнала" }}</span>
             <span style="justify-self: end"><button class="btn sm" type="button" @click="editing = c">Изменить</button></span>

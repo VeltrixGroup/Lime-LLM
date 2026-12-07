@@ -144,6 +144,13 @@ class _DetectionEngine:
         path = opt.cached_path(self.weights, self.device, self.imgsz)
         if path is None:
             return
+        failed = opt.failed_before(self.weights, self.device, self.imgsz)
+        if failed is not None and not path.exists():
+            _console.print(
+                f"[yellow]TensorRT engine build failed before ({failed[:160]}); detection "
+                "stays on PyTorch. `storeguard optimize` (.\\make.ps1 optimize) tries again.[/yellow]"
+            )
+            return
         if path.exists():
             try:  # engines go stale after a TensorRT / driver update
                 opt._check(path, self.device, self.imgsz)

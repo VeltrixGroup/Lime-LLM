@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 import storeguard.cloud.app as cloud_app
 from storeguard.cloud.app import create_cloud_app
+from storeguard.cloud.schemas import CameraCheckOut
 
 _RTSP = "rtsp://admin:s3cret@10.0.0.9:554/Streaming/Channels/101"
 _ZONES = [
@@ -175,18 +176,24 @@ def test_staff_can_read_but_not_write(app, owner: TestClient) -> None:
 
 def test_test_camera_connection_ok(owner: TestClient, monkeypatch) -> None:
     cam_id = _create_camera(owner).json()["id"]
-    monkeypatch.setattr(cloud_app, "_probe_camera", lambda source: True)
+    monkeypatch.setattr(
+        cloud_app, "_probe_camera",
+        lambda source: CameraCheckOut(ok=True, stage="ok", message="Камера работает"),
+    )
     res = owner.post(f"/api/cameras/{cam_id}/test")
     assert res.status_code == 200
-    assert res.json() == {"ok": True}
+    assert res.json() == {"ok": True, "stage": "ok", "message": "Камера работает"}
 
 
 def test_test_camera_connection_fails(owner: TestClient, monkeypatch) -> None:
     cam_id = _create_camera(owner).json()["id"]
-    monkeypatch.setattr(cloud_app, "_probe_camera", lambda source: False)
+    monkeypatch.setattr(
+        cloud_app, "_probe_camera",
+        lambda source: CameraCheckOut(ok=False, stage="auth", message="Неверный логин"),
+    )
     res = owner.post(f"/api/cameras/{cam_id}/test")
     assert res.status_code == 200
-    assert res.json() == {"ok": False}
+    assert res.json() == {"ok": False, "stage": "auth", "message": "Неверный логин"}
 
 
 def test_test_camera_requires_owner(owner: TestClient, app, monkeypatch) -> None:

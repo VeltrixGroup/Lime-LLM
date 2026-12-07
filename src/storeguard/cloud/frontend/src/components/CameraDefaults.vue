@@ -41,7 +41,7 @@ onMounted(load);
   <section class="card">
     <div class="card-head"><strong class="card-title">Доступ к камерам</strong>
       <span class="muted" style="font-size: 13px">{{ passwordSet ? "пароль сохранён" : "пароль не задан" }}</span></div>
-    <span class="hint">Один логин и пароль для всех камер. Камера добавляется по IP-адресу, ссылка собирается сама. При сохранении применяется ко всем камерам.</span>
+    <span class="hint">Общий логин и пароль — для камер, у которых не задан свой. Камера добавляется по IP-адресу, ссылка собирается сама. При сохранении применяется к этим камерам; камеры со своим логином не меняются.</span>
     <form class="grid2" @submit.prevent="save">
       <label class="field light">Логин<input v-model.trim="d.username" type="text" autocomplete="off" /></label>
       <label class="field light">Пароль<input v-model="d.password" type="password" :placeholder="passwordSet ? 'не менять' : ''" autocomplete="new-password" /></label>
