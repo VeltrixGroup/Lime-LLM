@@ -71,6 +71,17 @@ class CloudSettings(BaseSettings):
     #: (treat that URL like a password).
     telegram_api_base: str = ""
 
+    #: Start every store's enabled cameras when the app starts (store PC,
+    #: control panel + live detection in one process) — not only once
+    #: someone opens the Cameras page.
+    autostart_cameras: bool = True
+
+    #: Who may create a new store (sign up). Empty (auto): anyone, except on
+    #: a store PC (control panel + live detection in one process) once a
+    #: store exists there — new people are then added by an owner in
+    #: «Доступ и роли». ``true`` / ``false`` force it either way.
+    allow_signup: bool | None = None
+
     @property
     def is_dev_secret(self) -> bool:
         """True while the insecure default secret is still in use."""

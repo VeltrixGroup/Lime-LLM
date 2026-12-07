@@ -57,7 +57,7 @@ async function checkBot() {
     if (!res.ok) return setStatus("Telegram не принял токен — проверьте его у @BotFather", true);
     Object.assign(tg, await api("/api/settings/telegram"), { bot_token: "" });
     recipients.value = await api("/api/settings/telegram/recipients");
-    setStatus(res.chat_id ? `Бот @${res.bot_username} подключён${res.chat_found ? ", группа найдена" : ""}` : `Бот @${res.bot_username} работает. Добавьте его в группу и нажмите ещё раз`);
+    setStatus(res.chat_id ? `Бот @${res.bot_username} подключён${res.chat_found ? ", группа найдена" : ""}` : `Бот @${res.bot_username} работает. В течение 10 минут добавьте его в группу (или напишите в группе любое сообщение) и нажмите ещё раз`);
   } catch (err) {
     setStatus(err.message, true);
   }

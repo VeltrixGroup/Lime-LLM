@@ -22,20 +22,35 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
-from storeguard.cloud.auth import permissions_of, require_perm
+from sqlalchemy.orm import Session
+
+from storeguard.cloud.auth import permissions_of, require_perm, session_valid
+from storeguard.cloud.db import get_db
 from storeguard.cloud.models import Membership, User
 
 
 #: Live-side API paths that also need a stronger right than "live".
 #: Reviewing hard frames writes the detector's future training labels.
 _EXTRA_PERMS = (("/api/hard-frames", "cams_edit"),)
+#: The one change "live" alone may make: restart the store's own cameras
+#: from their saved settings (the Cameras page's restart button).
+_WATCHER_WRITES = ("/api/session/cloud",)
 
 
-def extra_perm(path: str) -> str | None:
-    """The right a ``/live`` path needs on top of "live", if any."""
+def extra_perm(path: str, method: str = "GET") -> str | None:
+    """The right a ``/live`` request needs on top of "live", if any.
+
+    "live" is for watching. Anything else that changes detection — stopping
+    it, starting sessions on arbitrary stream URLs (which makes this PC
+    connect wherever it is told), uploading videos — needs "cams_edit", the
+    right the cabinet asks for to edit cameras.
+    """
     for prefix, perm in _EXTRA_PERMS:
         if prefix in path:
             return perm
+    writes = method.upper() not in ("GET", "HEAD", "OPTIONS")
+    if writes and "/api/" in path and not path.rstrip("/").endswith(_WATCHER_WRITES):
+        return "cams_edit"
     return None
 
 
@@ -51,7 +66,7 @@ def live_access(
         return False, None
     with session_factory() as db:
         user = db.get(User, user_id)
-        if user is None or not user.is_active:
+        if user is None or not user.is_active or not session_valid(session, user):
             return False, None
         m = db.query(Membership).filter_by(user_id=user_id, tenant_id=tenant_id).one_or_none()
         if m is None:
@@ -103,7 +118,8 @@ class LoginRequired:
         import anyio
 
         allowed, tenant_id = await anyio.to_thread.run_sync(
-            live_access, self.session_factory, dict(scope.get("session", {})), extra_perm(path)
+            live_access, self.session_factory, dict(scope.get("session", {})),
+            extra_perm(path, scope.get("method", "GET")),
         )
         if allowed:
             # The dashboard runs cameras for *this* store (one-port mode).
@@ -188,6 +204,17 @@ def build_live_proxy_router(upstream_base: str, session_factory=None) -> APIRout
         # Registered before the catch-all below so it can't skip this check.
         return await _proxy_http(request, f"/api/hard-frames{path}")
 
+    def live_api_perm(
+        path: str,
+        request: Request,
+        db: Session = Depends(get_db),
+        membership: Membership = Depends(require_perm("live")),
+    ) -> Membership:
+        need = extra_perm(f"/api/{path}", request.method)
+        if need is not None and need not in permissions_of(db, membership):
+            raise HTTPException(status_code=403, detail=f"permission '{need}' required")
+        return membership
+
     @router.api_route(
         "/live/api/{path:path}",
         methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -195,7 +222,7 @@ def build_live_proxy_router(upstream_base: str, session_factory=None) -> APIRout
     async def live_api(
         path: str,
         request: Request,
-        _membership=Depends(require_perm("live")),
+        _membership: Membership = Depends(live_api_perm),
     ) -> Response:
         return await _proxy_http(request, f"/api/{path}")
 

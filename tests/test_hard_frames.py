@@ -66,3 +66,32 @@ def test_old_days_are_deleted(tmp_path) -> None:
     assert c.consider(np.zeros((10, 10, 3), np.uint8), [_t(1, conf=0.3)], time.time())
     _wait(c)
     assert not old.exists() and keep.exists() and other.exists()
+
+
+def test_old_days_keep_approved_frames(tmp_path) -> None:
+    """The 30-day cleanup used to delete the reviewer's approved frames too."""
+    old = tmp_path / (date.today() - timedelta(days=hf.KEEP_DAYS + 1)).isoformat() / "cam"
+    old.mkdir(parents=True)
+    for name, review in (("approved", {"status": "approved", "boxes": []}),
+                         ("rejected", {"status": "rejected", "boxes": []}), ("todo", None)):
+        (old / f"{name}.jpg").write_bytes(b"jpg")
+        (old / f"{name}.txt").write_text("")
+        meta = {"camera": "cam"}
+        if review:
+            meta["review"] = review
+        (old / f"{name}.json").write_text(json.dumps(meta))
+    c = HardFrameCollector(tmp_path, "cam")
+    assert c.consider(np.zeros((10, 10, 3), np.uint8), [_t(1, conf=0.3)], time.time())
+    _wait(c)
+    assert sorted(p.name for p in old.iterdir()) == ["approved.jpg", "approved.json", "approved.txt"]
+
+
+def test_an_old_day_with_nothing_approved_is_removed_entirely(tmp_path) -> None:
+    old = tmp_path / (date.today() - timedelta(days=hf.KEEP_DAYS + 2)).isoformat() / "cam"
+    old.mkdir(parents=True)
+    (old / "x.jpg").write_bytes(b"jpg")
+    (old / "x.json").write_text("{}")
+    c = HardFrameCollector(tmp_path, "cam")
+    assert c.consider(np.zeros((10, 10, 3), np.uint8), [_t(1, conf=0.3)], time.time())
+    _wait(c)
+    assert not old.parent.exists()

@@ -140,7 +140,8 @@ def test_unknown_person_in_staff_zone_becomes_candidate() -> None:
         act.observe([Observation(gid=9, zones=["Склад"], feature=feat,
                                  crop_jpeg=b"jpg" if i == 0 else None, area=100)], t0 + i)
     (cand,) = act.take_candidates()
-    assert cand["person_id"] == "9" and cand["zone"] == "Склад" and cand["crop"] == b"jpg"
+    # tagged with this run, so a restart's new person "9" is never the old one
+    assert cand["person_id"] == f"{act.run_id}-9" and cand["zone"] == "Склад" and cand["crop"] == b"jpg"
     assert act.take_candidates() == []  # once per visit
 
 

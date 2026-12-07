@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import shutil
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -93,6 +92,32 @@ def yolo_labels(tracks: list[Track], width: int, height: int) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _approved(meta_path: Path) -> bool:
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (meta.get("review") or {}).get("status") == "approved"
+
+
+def _prune_unapproved(day_dir: Path) -> None:
+    """Remove every frame under ``day_dir`` that isn't approved, then empty folders."""
+    for cam_dir in [p for p in day_dir.iterdir() if p.is_dir()]:
+        for jpg in cam_dir.glob("*.jpg"):
+            if _approved(jpg.with_suffix(".json")):
+                continue
+            for ext in (".jpg", ".txt", ".json"):
+                jpg.with_suffix(ext).unlink(missing_ok=True)
+        for meta in cam_dir.glob("*.json"):  # metadata whose picture never got written
+            if not meta.with_suffix(".jpg").exists():
+                meta.unlink(missing_ok=True)
+                meta.with_suffix(".txt").unlink(missing_ok=True)
+        if not any(cam_dir.iterdir()):
+            cam_dir.rmdir()
+    if not any(day_dir.iterdir()):
+        day_dir.rmdir()
+
+
 class HardFrameCollector:
     """Per-camera sampler of hard frames (call :meth:`consider` every processed frame)."""
 
@@ -148,7 +173,12 @@ class HardFrameCollector:
         return len(list(d.glob("*.jpg"))) if d.is_dir() else 0
 
     def _cleanup(self, today: date) -> None:
-        """Delete day folders older than :data:`KEEP_DAYS`."""
+        """Delete frames older than :data:`KEEP_DAYS` — except approved ones.
+
+        Approved frames are the reviewer's work and the fine-tuning data
+        (and its fixed exam set): deleting whole day folders used to wipe
+        them a month after review. Unreviewed and rejected frames go.
+        """
         if not self.root.is_dir():
             return
         oldest = today - timedelta(days=KEEP_DAYS)
@@ -158,7 +188,7 @@ class HardFrameCollector:
             except ValueError:
                 continue  # not one of ours
             if day < oldest and d.is_dir():
-                shutil.rmtree(d, ignore_errors=True)
+                _prune_unapproved(d)
 
     def _write(self, frame: np.ndarray, tracks: list[Track], when: datetime, meta: dict) -> None:
         try:

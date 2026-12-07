@@ -47,6 +47,10 @@ class _Identity:
     bank: deque = field(default_factory=lambda: deque(maxlen=24))
     last_seen: float = 0.0
     paid: bool = False
+    #: Seconds at the shelves, summed over every camera of the store.
+    shelf_sec: float = 0.0
+    #: A checkout was already reported for this person (POS cross-check).
+    checkout_reported: bool = False
 
 
 class IdentityRegistry:
@@ -132,6 +136,29 @@ class IdentityRegistry:
         with self._lock:
             ident = self._ids.get(gid)
             return bool(ident and ident.paid)
+
+    def add_shelf_dwell(self, gid: int, seconds: float) -> float:
+        """Add shelf time seen on one camera; return the store-wide total.
+
+        Shelves and the exit are often on different cameras: per-camera
+        totals meant a door camera never saw anyone "take goods", so
+        exit-without-paying could never fire there.
+        """
+        with self._lock:
+            ident = self._ids.get(gid)
+            if ident is None:
+                return seconds
+            ident.shelf_sec += max(0.0, seconds)
+            return ident.shelf_sec
+
+    def claim_checkout(self, gid: int) -> bool:
+        """True the first time a checkout is reported for ``gid`` (any camera)."""
+        with self._lock:
+            ident = self._ids.get(gid)
+            if ident is None or ident.checkout_reported:
+                return False
+            ident.checkout_reported = True
+            return True
 
     def reset(self) -> None:
         with self._lock:

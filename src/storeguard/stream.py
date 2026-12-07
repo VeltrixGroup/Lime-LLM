@@ -210,6 +210,24 @@ class VideoStream:
             self._cap = None
 
     def _read_direct(self) -> np.ndarray | None:
+        try:
+            return self._read_once()
+        except Exception:  # noqa: BLE001 — e.g. cv2.error from a hardware decoder
+            # The grabber thread used to die here and the camera never came
+            # back. Drop the capture and reconnect like after a lost stream.
+            if self._is_file:
+                raise
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._cap = None
+            self.problem = "stream_lost"
+            self._next_reconnect = time.monotonic() + self.reconnect_sec
+            return None
+
+    def _read_once(self) -> np.ndarray | None:
         if self._cap is None:
             if self._is_file:
                 return None

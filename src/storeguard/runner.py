@@ -22,6 +22,7 @@ import queue
 import threading
 import time
 import traceback
+from pathlib import Path
 from collections import deque
 
 import cv2

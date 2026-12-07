@@ -411,8 +411,25 @@ def create_app(
         for session in sessions:
             session.stop()
 
+    def _owner(session) -> str | None:
+        """The store a session was started for (``None``: standalone use)."""
+        return getattr(session, "owner", None)
+
+    def _visible(sessions, tenant: str | None) -> list:
+        """The sessions a request may see and control.
+
+        One-port mode (the cabinet's ``/live`` gate sets the tenant) shows a
+        store only its own cameras. Without a tenant (standalone dashboard,
+        or the cabinet's proxy) everything is visible, as before. Every
+        store's owner may open ``/live``, so without this anyone who signed
+        up could list, watch and stop another store's cameras.
+        """
+        if tenant is None:
+            return list(sessions)
+        return [s for s in sessions if _owner(s) == tenant]
+
     def _replace_sessions(
-        new: list[DetectionSession], start: bool = False
+        new: list[DetectionSession], start: bool = False, tenant: str | None = None
     ) -> None:
         """Swap the session registry: stop the old sessions, then start the new.
 
@@ -426,11 +443,17 @@ def create_app(
         concurrent replace/stop that lands in between can't leave an
         unregistered, unstoppable worker running.
         """
+        for session in new:
+            session.owner = tenant
         with app.state.session_lock:
-            old = list(app.state.sessions.values())
-            app.state.sessions = {s.id: s for s in new}
+            old = _visible(app.state.sessions.values(), tenant)
+            gone = {s.id for s in old}
+            kept = {sid: s for sid, s in app.state.sessions.items() if sid not in gone}
+            app.state.sessions = {**kept, **{s.id: s for s in new}}
         _stop_sessions(old)
-        keep = {id(s.context) for s in new}
+        with app.state.session_lock:
+            remaining = list(app.state.sessions.values())
+        keep = {id(s.context) for s in remaining}
         for ctx in {id(s.context): s.context for s in old}.values():
             if ctx is not None and id(ctx) not in keep:
                 ctx.stop()
@@ -459,10 +482,10 @@ def create_app(
         )
 
     @app.get("/api/sessions")
-    def list_sessions() -> JSONResponse:
-        """All live sessions with their stats — the UI polls this endpoint."""
+    def list_sessions(request: Request) -> JSONResponse:
+        """This store's live sessions with their stats — the UI polls this endpoint."""
         with app.state.session_lock:
-            sessions = list(app.state.sessions.values())
+            sessions = _visible(app.state.sessions.values(), _request_tenant(request))
         return JSONResponse(
             {
                 "max_cameras": MAX_CAMERAS,
@@ -476,13 +499,13 @@ def create_app(
         return JSONResponse(app.state.load_report or {"cameras": [], "notes": ["No reading yet."]})
 
     @app.post("/api/sessions/stop")
-    def stop_all_sessions() -> JSONResponse:
-        """Stop and remove every session."""
-        _replace_sessions([])
+    def stop_all_sessions(request: Request) -> JSONResponse:
+        """Stop and remove every session (of this store, in one-port mode)."""
+        _replace_sessions([], tenant=_request_tenant(request))
         return JSONResponse({"stopped": True})
 
     @app.post("/api/session/local")
-    def create_local_session(body: LocalSessionRequest) -> JSONResponse:
+    def create_local_session(body: LocalSessionRequest, request: Request) -> JSONResponse:
         """Open a video from ``data/`` without re-uploading through the browser."""
         video_path = _resolve_data_video(app.state.data_dir, body.path)
         session_id = uuid.uuid4().hex[:_SESSION_ID_LEN]
@@ -494,7 +517,7 @@ def create_app(
             loop=body.loop,
             kind="local",
         )
-        _replace_sessions([session])
+        _replace_sessions([session], tenant=_request_tenant(request))
         return JSONResponse(
             {
                 "id": session_id,
@@ -551,7 +574,7 @@ def create_app(
             )
             for entry in cleaned
         ]
-        _replace_sessions(sessions, start=True)
+        _replace_sessions(sessions, start=True, tenant=_request_tenant(request))
         return JSONResponse(
             {
                 "count": len(sessions),
@@ -587,6 +610,10 @@ def create_app(
                 status_code=400, detail=f"could not reach the cloud: {exc}"
             ) from exc
 
+        return JSONResponse(_start_cameras(cfg, client, tenant_id, body.process_every))
+
+    def _start_cameras(cfg: dict, client, tenant_id: str | None, process_every: int = 1) -> dict:
+        """(Re)start a store's enabled cameras from its cloud config."""
         cams = [c for c in cfg.get("cameras", []) if c.get("enabled", True)]
         if not cams:
             raise HTTPException(
@@ -600,7 +627,8 @@ def create_app(
                 session_id=uuid.uuid4().hex[:_SESSION_ID_LEN],
                 source=c["source"],
                 filename=c.get("name") or _camera_label(c["source"]),
-                process_every=body.process_every,
+                # Each camera's own "analyse every N-th frame" from the cabinet.
+                process_every=max(1, int(c.get("process_every") or process_every)),
                 loop=False,
                 kind="camera",
                 zones=_zones_from_cloud(c.get("zones", [])),
@@ -609,23 +637,38 @@ def create_app(
             )
             for c in cams
         ]
-        _replace_sessions(sessions, start=True)
-        return JSONResponse(
-            {
-                "count": len(sessions),
-                "total_enabled": total,
-                "tenant_name": cfg.get("tenant_name", ""),
-                "sessions": [
-                    {"id": s.id, "filename": s.filename, "source": "camera", "camera_id": s.camera_id}
-                    for s in sessions
-                ],
-            }
-        )
+        _replace_sessions(sessions, start=True, tenant=tenant_id)
+        return {
+            "count": len(sessions),
+            "total_enabled": total,
+            "tenant_name": cfg.get("tenant_name", ""),
+            "sessions": [
+                {"id": s.id, "filename": s.filename, "source": "camera", "camera_id": s.camera_id}
+                for s in sessions
+            ],
+        }
+
+    def start_store(tenant_id: str) -> int:
+        """Start a store's cameras without a browser (one-port mode, at server start).
+
+        Detection used to start only when someone opened the Cameras page:
+        after the store PC booted, or the service restarted the app, no camera
+        was analysed until then. Returns how many cameras were started.
+        """
+        if app.state.port_factory is None:
+            return 0
+        client = app.state.port_factory(tenant_id)
+        try:
+            return _start_cameras(client.get_config(), client, tenant_id)["count"]
+        except HTTPException:
+            return 0  # no enabled cameras
+
+    app.state.start_store = start_store
 
     @app.get("/api/session/{session_id}/snapshot.jpg")
-    def session_snapshot(session_id: str) -> Response:
+    def session_snapshot(session_id: str, request: Request) -> Response:
         """The newest raw frame (the "Снимок" button)."""
-        jpeg = _require_session(session_id).snapshot()
+        jpeg = _require_session(session_id, request).snapshot()
         if jpeg is None:
             raise HTTPException(status_code=404, detail="no frame yet")
         return Response(
@@ -635,11 +678,11 @@ def create_app(
         )
 
     @app.get("/api/session/{session_id}/clip.mp4")
-    def session_clip(session_id: str) -> FileResponse:
+    def session_clip(session_id: str, request: Request) -> FileResponse:
         """The last ~15 s as an mp4 (the "Записать клип" button)."""
         from storeguard.alerts import write_mp4_clip
 
-        frames, fps = _require_session(session_id).recent_frames()
+        frames, fps = _require_session(session_id, request).recent_frames()
         if not frames:
             raise HTTPException(status_code=404, detail="no frames yet")
         out = app.state.upload_root / f"clip-{session_id}-{uuid.uuid4().hex[:6]}.mp4"
@@ -648,7 +691,7 @@ def create_app(
         return FileResponse(out, media_type="video/mp4", filename=f"clip-{session_id}.mp4")
 
     @app.post("/api/session/camera")
-    def create_camera_session(body: CameraSessionRequest) -> JSONResponse:
+    def create_camera_session(body: CameraSessionRequest, request: Request) -> JSONResponse:
         """Open a single live RTSP/HTTP camera URL for detection."""
         url = _clean_camera_url(body.url)
         if not url:
@@ -663,7 +706,7 @@ def create_app(
             loop=False,
             kind="camera",
         )
-        _replace_sessions([session])
+        _replace_sessions([session], tenant=_request_tenant(request))
         return JSONResponse(
             {
                 "id": session_id,
@@ -676,6 +719,7 @@ def create_app(
 
     @app.post("/api/session")
     async def create_session(
+        request: Request,
         file: UploadFile = File(...),
         process_every: int = Form(1),
         loop: bool = Form(True),
@@ -714,7 +758,7 @@ def create_app(
             kind="upload",
         )
         # create_session is async: run the (thread-joining) swap off the loop.
-        await run_in_threadpool(_replace_sessions, [session])
+        await run_in_threadpool(_replace_sessions, [session], False, _request_tenant(request))
 
         return JSONResponse(
             {
@@ -726,30 +770,32 @@ def create_app(
             }
         )
 
-    def _require_session(session_id: str) -> DetectionSession:
+    def _require_session(session_id: str, request: Request | None = None) -> DetectionSession:
         with app.state.session_lock:
             session = app.state.sessions.get(session_id)
-        if session is None:
+        tenant = _request_tenant(request)
+        if session is None or (tenant is not None and _owner(session) != tenant):
             raise HTTPException(status_code=404, detail="session not found")
         return session
 
     @app.post("/api/session/{session_id}/start")
-    def start_session(session_id: str, process_every: int | None = None) -> JSONResponse:
-        session = _require_session(session_id)
+    def start_session(session_id: str, request: Request, process_every: int | None = None) -> JSONResponse:
+        session = _require_session(session_id, request)
         if process_every is not None:
             session.set_process_every(process_every)
         session.start()
         return JSONResponse({"id": session_id, "running": True})
 
     @app.post("/api/session/{session_id}/stop")
-    def stop_session(session_id: str) -> JSONResponse:
-        session = _require_session(session_id)
+    def stop_session(session_id: str, request: Request) -> JSONResponse:
+        session = _require_session(session_id, request)
         session.stop()
         return JSONResponse({"id": session_id, "running": False})
 
     @app.delete("/api/session/{session_id}")
-    def delete_session(session_id: str) -> JSONResponse:
+    def delete_session(session_id: str, request: Request) -> JSONResponse:
         """Stop one session and drop it from the registry."""
+        _require_session(session_id, request)
         with app.state.session_lock:
             session = app.state.sessions.pop(session_id, None)
         if session is None:
@@ -763,13 +809,13 @@ def create_app(
         return JSONResponse({"id": session_id, "removed": True})
 
     @app.get("/api/session/{session_id}/stats")
-    def session_stats(session_id: str) -> JSONResponse:
-        session = _require_session(session_id)
+    def session_stats(session_id: str, request: Request) -> JSONResponse:
+        session = _require_session(session_id, request)
         return JSONResponse(_stats_payload(session))
 
     @app.get("/api/session/{session_id}/stream")
-    def session_stream(session_id: str) -> StreamingResponse:
-        session = _require_session(session_id)
+    def session_stream(session_id: str, request: Request) -> StreamingResponse:
+        session = _require_session(session_id, request)
         boundary = "frame"
 
         def generate():
@@ -815,6 +861,7 @@ def create_app(
         WebSocket; each binary message is ``12-byte session id + JPEG``.
         """
         await ws.accept()
+        ws_tenant = ws.scope.get("state", {}).get("cabinet_tenant_id")
         last_sent: dict[str, int] = {}
         thumb_sent: dict[str, int] = {}
         sent_at: dict[str, float] = {}
@@ -859,7 +906,7 @@ def create_app(
         try:
             while not recv_task.done():
                 with app.state.session_lock:
-                    sessions = list(app.state.sessions.values())
+                    sessions = _visible(app.state.sessions.values(), ws_tenant)
                 live_ids = {s.id for s in sessions}
                 for known in list(last_sent):
                     if known not in live_ids:

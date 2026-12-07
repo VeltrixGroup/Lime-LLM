@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from storeguard.cloud import lime_crm, mailer, services, telegram
 from storeguard.cloud.live_proxy import LoginRequired, build_live_proxy_router
 from storeguard.cloud.auth import (
+    password_version,
     current_agent,
     current_membership,
     current_user,
@@ -117,6 +119,11 @@ from storeguard.cloud.security import (
 from storeguard.cloud.settings import get_settings
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+#: Clip types the cabinet plays / shows inline.
+_SAFE_CLIP_TYPES = frozenset({
+    "video/mp4", "video/webm", "video/quicktime", "video/x-m4v",
+    "image/jpeg", "image/png", "image/gif",
+})
 _CLIP_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".jpg", ".jpeg", ".png", ".gif"}
 def _probe_camera(source: str) -> CameraCheckOut:
     """Check a stream and say how far it got (see :mod:`storeguard.rtsp_probe`).
@@ -424,10 +431,34 @@ def create_cloud_app(
                 yield
             else:
                 async with live_app.router.lifespan_context(live_app):
+                    if settings.autostart_cameras:
+                        threading.Thread(
+                            target=_autostart_cameras, name="camera-autostart", daemon=True
+                        ).start()
                     yield
         finally:
             if poller is not None:
                 poller.stop()
+
+    def _autostart_cameras() -> None:
+        """Start every store's enabled cameras (see the live app's start_store)."""
+        from rich.console import Console as _Console
+
+        start_store = getattr(live_app.state, "start_store", None)
+        if start_store is None:
+            return
+        with session_factory() as db:
+            tenants = list(db.scalars(
+                select(Camera.tenant_id).where(Camera.enabled.is_(True)).distinct()
+            ))
+        for tenant_id in tenants:
+            try:
+                started = start_store(tenant_id)
+            except Exception as exc:  # noqa: BLE001 — the panel must start anyway
+                _Console(stderr=True).print(f"[yellow]Camera autostart failed: {exc}[/yellow]")
+                continue
+            if started:
+                _Console(stderr=True).print(f"[green]Started {started} camera(s) by itself.[/green]")
 
     app = FastAPI(
         title="storeguard cloud",
@@ -473,6 +504,13 @@ def create_cloud_app(
         body: SignupRequest, request: Request, db: Session = Depends(get_db)
     ) -> MeOut:
         """Create an organization + its owner user, and log them in."""
+        allow = settings.allow_signup
+        if allow is None:
+            # A store PC serves one store: once it exists, a stranger who can
+            # reach the panel must not be able to make a store of their own.
+            allow = live_app is None or db.scalar(select(Tenant.id).limit(1)) is None
+        if not allow:
+            raise HTTPException(status_code=403, detail="signup is closed")
         email = normalize_email(body.email)
         if db.scalar(select(User.id).where(User.email == email)) is not None:
             raise HTTPException(status_code=409, detail="email already registered")
@@ -499,7 +537,7 @@ def create_cloud_app(
         ensure_system_roles(db, tenant.id)
         db.commit()
 
-        login_session(request, user.id, tenant.id)
+        login_session(request, user.id, tenant.id, user.password_hash)
         return _me_payload(db, user, tenant, membership)
 
     @app.post("/api/auth/login", response_model=MeOut)
@@ -529,7 +567,7 @@ def create_cloud_app(
         tenant = db.get(Tenant, membership.tenant_id)
         user.last_login_at = datetime.now(timezone.utc)
         db.commit()
-        login_session(request, user.id, tenant.id)
+        login_session(request, user.id, tenant.id, user.password_hash)
         return _me_payload(db, user, tenant, membership)
 
     @app.post("/api/auth/logout")
@@ -664,14 +702,19 @@ def create_cloud_app(
     @app.post("/api/auth/change-password")
     def change_password(
         body: ChangePasswordRequest,
+        request: Request,
         db: Session = Depends(get_db),
         user: User = Depends(current_user),
     ) -> dict:
-        """Change the caller's own password (verifies the current one)."""
+        """Change the caller's own password (verifies the current one).
+
+        Every other login of this user ends; this one stays logged in.
+        """
         if not verify_password(body.current_password, user.password_hash):
             raise HTTPException(status_code=403, detail="current password is incorrect")
         user.password_hash = hash_password(body.new_password)
         db.commit()
+        request.session["pwv"] = password_version(user.password_hash)
         return {"ok": True}
 
     @app.post("/api/auth/forgot-password", status_code=202)
@@ -1073,10 +1116,15 @@ def create_cloud_app(
             raise HTTPException(status_code=404, detail="event not found")
         if not ev.clip_path or not Path(ev.clip_path).is_file():
             raise HTTPException(status_code=404, detail="no clip for this event")
-        return FileResponse(
-            ev.clip_path,
-            media_type=ev.clip_content_type or "application/octet-stream",
-        )
+        # The type comes from whoever uploaded the clip (an agent key): served
+        # as given, "text/html" made a script run in the owner's cabinet.
+        # Only known video/image types are shown inline; anything else downloads.
+        media_type = (ev.clip_content_type or "").split(";")[0].strip().lower()
+        headers = {"X-Content-Type-Options": "nosniff"}
+        if media_type not in _SAFE_CLIP_TYPES:
+            media_type = "application/octet-stream"
+            headers["Content-Disposition"] = "attachment"
+        return FileResponse(ev.clip_path, media_type=media_type, headers=headers)
 
     # ---- telegram settings (cabinet side, owner-only) ----
 

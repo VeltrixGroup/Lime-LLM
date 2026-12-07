@@ -14,6 +14,7 @@ const showDates = ref(false);
 const filter = ref("all");
 const data = ref(null);
 const selectedId = ref(route.query.id || null);
+const linkedId = route.query.id || null; // the incident a link (Telegram) opened
 const detail = ref(null);
 const playing = ref(false);
 const videoError = ref(false);
@@ -29,8 +30,12 @@ async function load() {
   }
   try {
     data.value = await api(`/api/incidents?${q}`);
-    if (!selectedId.value || !data.value.items.some((i) => i.id === selectedId.value)) {
-      selectedId.value = route.query.id && !data.value.items.length ? route.query.id : data.value.items[0]?.id || null;
+    // An incident opened by link (Telegram) stays selected even when it is
+    // not in this list (older, or beyond the newest 200): it used to switch
+    // silently to the first incident — a different one, with live buttons.
+    const linked = linkedId && selectedId.value === linkedId;
+    if (!linked && (!selectedId.value || !data.value.items.some((i) => i.id === selectedId.value))) {
+      selectedId.value = data.value.items[0]?.id || null;
     }
   } catch (err) {
     setStatus(err.message, true);

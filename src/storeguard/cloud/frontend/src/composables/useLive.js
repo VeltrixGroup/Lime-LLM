@@ -99,19 +99,29 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
     };
   }
 
-  async function init() {
-    const ok = await loadSessions();
-    if (!ok || closed) return;
-    if (autostart && !sessions.value.length) {
-      try {
-        await start();
-      } catch {
-        /* no cameras yet / remote edge — the page shows why */
-      }
+  // Start the store's cameras when none run (at most once a minute): also
+  // after the server restarted while this page stayed open.
+  let lastAutostart = 0;
+  async function autostartIfIdle() {
+    if (!autostart || closed || sessions.value.length) return;
+    if (Date.now() - lastAutostart < 60000) return;
+    lastAutostart = Date.now();
+    try {
+      await start();
+    } catch {
+      /* no cameras yet / remote edge — the page shows why */
     }
+  }
+
+  async function init() {
+    // Poll and connect even if the first answer failed (server restarting):
+    // the page used to stay "unavailable" for the rest of the day.
+    if (await loadSessions()) await autostartIfIdle();
     if (closed) return; // left the page while we were waiting
     connect();
-    poll = setInterval(loadSessions, 5000);
+    poll = setInterval(async () => {
+      if (await loadSessions()) await autostartIfIdle();
+    }, 5000);
   }
 
   onUnmounted(() => {

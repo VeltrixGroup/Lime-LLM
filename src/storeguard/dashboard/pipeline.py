@@ -128,6 +128,11 @@ def _thumbnail(image: np.ndarray) -> np.ndarray:
     )
 
 
+#: Errors of one frame that the next good frame clears.
+_TRANSIENT_ERRORS = ("detection error", "processing error", "pocket detection failed",
+                     "take_cash detection failed")
+
+
 def _encode_jpeg(image: np.ndarray, quality: int = _FRAME_JPEG_QUALITY) -> bytes | None:
     ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return buf.tobytes() if ok else None
@@ -212,8 +217,8 @@ def build_action_scenarios(
     """
     if action is None:
         return []
-    has_shelf = any(z.name.startswith("shelf") for z in zones)
-    has_register = any(z.name.startswith("register") for z in zones)
+    has_shelf = any(z.name.lower().startswith("shelf") for z in zones)
+    has_register = any(z.name.lower().startswith("register") for z in zones)
     want_pocket = has_shelf or not zones
     if not (want_pocket or has_register):
         return []
@@ -510,6 +515,7 @@ class DetectionSession:
             self._zones,
             checkout_dwell_sec=checkout_dwell_sec,
             is_paid=self._registry.is_paid,
+            add_shelf_dwell=self._registry.add_shelf_dwell,
         )
         self._alert_queue = alert_queue
         # (ts, preview-size JPEG) pairs from the last ~_CLIP_SECONDS, for evidence clips.
@@ -680,6 +686,44 @@ class DetectionSession:
                 except queue.Full:
                     pass
 
+    def _analyse_frame(
+        self, frame: np.ndarray, tracks: list[Track], ts: float
+    ) -> tuple[list[Track], dict[int, str], list[Event], bool]:
+        """Everything after detection for one frame: ids, payment, scenarios, overlay.
+
+        Returns the tracks with global ids, paid statuses, new events and
+        whether an action scenario failed on this frame (its error stays up).
+        """
+        assert self._identities is not None
+        if self._hard is not None:
+            try:  # local tracker ids: a lost-and-found person shows as a switch
+                self._hard.consider(frame, tracks, ts)
+            except Exception:  # noqa: BLE001 — never stop the camera for this
+                pass
+        tracks = self._identities.update(frame, tracks, ts)
+        statuses = self._payment.update(frame, tracks, ts)
+        # Paid anywhere (e.g. at the cashier camera) is paid everywhere.
+        for gid, status in statuses.items():
+            if status == "paid":
+                self._registry.mark_paid(gid)
+            elif self._registry.is_paid(gid):
+                statuses[gid] = "paid"
+        # Shoplifting checks are for shoppers: employees restocking shelves
+        # and walking out of the door used to raise "Попытка выноса товара".
+        # Taking cash from the register is checked for everyone.
+        visitors = [t for t in tracks if not self.context.activity.is_staff(t.track_id)]
+        new_events = self._exit_scenario.update(frame, visitors, ts)
+        failed = False
+        for sc in self._action_scenarios:
+            try:
+                new_events.extend(sc.update(frame, tracks if sc.kind == "take_cash" else visitors, ts))
+            except Exception as exc:  # noqa: BLE001 — never kill the camera
+                failed = True
+                with self._lock:
+                    self._stats.error = f"{sc.kind} detection failed: {exc}"
+        new_events += self._analyse(frame, tracks, statuses, ts)
+        return tracks, statuses, new_events, failed
+
     def _diagnose(self, problem: str, placeholder: str) -> None:
         """Replace the generic "no video" error with the reason (in the background).
 
@@ -797,13 +841,20 @@ class DetectionSession:
                 "label": label, "color": color, "rec": rec,
                 "kind": "staff" if emp_id else "visitor",
             })
-            # Served at a register -> POS receipt cross-check.
+            # Served at a register -> POS receipt cross-check: once per person
+            # for the whole store, from the camera that sees them at the
+            # checkout. A person marked paid elsewhere used to be reported
+            # again by every other camera, later and with no register — the
+            # receipt check then found nothing and raised a false
+            # "товар передан без пробития чека".
             if statuses.get(gid) == "paid" and gid not in self._paid_seen:
-                self._paid_seen.add(gid)
                 zone = next((z for z in zones if zone_kind(z) == "checkout"), "")
-                # "checkout Касса 2" -> "Касса 2" (what the POS calls the register)
-                register = zone.split(" ", 1)[1].strip() if " " in zone else zone
-                ctx.report_checkout(ts, self.camera_id, gid, register)
+                if zone:
+                    self._paid_seen.add(gid)
+                    if self._registry.claim_checkout(gid):
+                        # "checkout Касса 2" -> "Касса 2" (what the POS calls the register)
+                        register = zone.split(" ", 1)[1].strip() if " " in zone else zone
+                        ctx.report_checkout(ts, self.camera_id, gid, register)
         ctx.activity.observe(obs, ts)
         for item in ctx.activity.take_feed():
             title = "Посетитель вошёл" if item["kind"] == "enter" else "Посетитель вышел"
@@ -1023,30 +1074,25 @@ class DetectionSession:
                         if self._stop.wait(timeout=1.0):
                             break
                         continue
+                    try:
+                        tracks, statuses, new_events, failed = self._analyse_frame(frame, tracks, ts)
+                    except Exception as exc:  # noqa: BLE001
+                        if is_file:
+                            raise
+                        # Same rule as for the detector above: a failure in the
+                        # phone pass, ReID, zones or the overlay used to end
+                        # this camera's thread for good ("no signal" until a
+                        # restart). Skip the frame and carry on.
+                        with self._lock:
+                            self._stats.error = self._sanitize(f"processing error: {exc}")
+                        if self._stop.wait(timeout=1.0):
+                            break
+                        continue
                     with self._lock:
-                        if self._stats.error and self._stats.error.startswith("detection error"):
+                        if not failed and self._stats.error and self._stats.error.startswith(
+                            _TRANSIENT_ERRORS
+                        ):
                             self._stats.error = None
-                    if self._hard is not None:
-                        try:  # local tracker ids: a lost-and-found person shows as a switch
-                            self._hard.consider(frame, tracks, ts)
-                        except Exception:  # noqa: BLE001 — never stop the camera for this
-                            pass
-                    tracks = self._identities.update(frame, tracks, ts)
-                    statuses = self._payment.update(frame, tracks, ts)
-                    # Paid anywhere (e.g. at the cashier camera) is paid everywhere.
-                    for gid, status in statuses.items():
-                        if status == "paid":
-                            self._registry.mark_paid(gid)
-                        elif self._registry.is_paid(gid):
-                            statuses[gid] = "paid"
-                    new_events = self._exit_scenario.update(frame, tracks, ts)
-                    for sc in self._action_scenarios:
-                        try:
-                            new_events.extend(sc.update(frame, tracks, ts))
-                        except Exception as exc:  # noqa: BLE001 — never kill the camera
-                            with self._lock:
-                                self._stats.error = f"{sc.kind} detection failed: {exc}"
-                    new_events += self._analyse(frame, tracks, statuses, ts)
                     # Evidence ring: preview-size JPEGs (see JpegFrames); keep
                     # the newest raw frame for full-quality snapshots.
                     self._last_raw = frame

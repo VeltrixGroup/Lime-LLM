@@ -1108,9 +1108,16 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         cfg.bot_username = me.get("username", "")
         found = None
         if not cfg.chat_id:
+            from storeguard.cloud import tgbot
+
+            # Only a group added (or written to) from now on is taken: see
+            # tgbot.open_pairing. Older updates may come from anyone's group.
+            tgbot.open_pairing(membership.tenant_id)
             for upd in telegram.get_updates(cfg.bot_token, cfg.update_offset):
                 chat = (upd.get("my_chat_member") or upd.get("message") or {}).get("chat") or {}
-                if chat.get("type") in ("group", "supergroup"):
+                if chat.get("type") in ("group", "supergroup") and tgbot.pairing_accepts(
+                    membership.tenant_id, tgbot._update_time(upd)
+                ):
                     found = str(chat["id"])
             if found:
                 cfg.chat_id = found

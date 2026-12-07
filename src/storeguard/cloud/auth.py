@@ -8,6 +8,8 @@ stale ``tenant_id`` can never grant access to another store's data.
 
 from __future__ import annotations
 
+import hashlib
+
 from datetime import datetime, timezone
 
 from fastapi import Depends, HTTPException, Request
@@ -30,12 +32,36 @@ from storeguard.cloud.security import hash_token
 
 _USER_KEY = "user_id"
 _TENANT_KEY = "tenant_id"
+_PASSWORD_KEY = "pwv"
 
 
-def login_session(request: Request, user_id: str, tenant_id: str) -> None:
-    """Mark the session as logged in for ``user_id`` on ``tenant_id``."""
+def password_version(password_hash: str) -> str:
+    """A short fingerprint of the stored password hash, kept in the session.
+
+    Sessions are signed cookies valid for two weeks; without this a changed
+    or reset password left every old login working. A session whose
+    fingerprint no longer matches the user's password is logged out.
+    """
+    return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
+
+
+def session_valid(session: dict, user: User) -> bool:
+    """The session was made with the user's current password."""
+    return session.get(_PASSWORD_KEY) == password_version(user.password_hash)
+
+
+def login_session(
+    request: Request, user_id: str, tenant_id: str, password_hash: str | None = None
+) -> None:
+    """Mark the session as logged in for ``user_id`` on ``tenant_id``.
+
+    ``password_hash``: the user's current one (signup, login, password
+    change); leave it out to only switch the store of a logged-in session.
+    """
     request.session[_USER_KEY] = user_id
     request.session[_TENANT_KEY] = tenant_id
+    if password_hash is not None:
+        request.session[_PASSWORD_KEY] = password_version(password_hash)
 
 
 def logout_session(request: Request) -> None:
@@ -51,8 +77,9 @@ def current_user(
     if not user_id:
         raise HTTPException(status_code=401, detail="not authenticated")
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
-        # Stale/invalid session — drop it so the client is told to log in again.
+    if user is None or not user.is_active or not session_valid(request.session, user):
+        # Stale/invalid session (or the password changed since) — drop it so
+        # the client is told to log in again.
         request.session.clear()
         raise HTTPException(status_code=401, detail="not authenticated")
     return user
@@ -86,23 +113,26 @@ def current_membership(
 def ensure_system_roles(db: Session, tenant_id: str) -> dict[str, Role]:
     """Create any missing built-in :class:`Role` rows for a tenant; return all roles."""
     roles = {r.key: r for r in db.scalars(select(Role).where(Role.tenant_id == tenant_id))}
-    added = False
-    for key, spec in DEFAULT_ROLES.items():
-        if key not in roles:
-            role = Role(
-                tenant_id=tenant_id,
-                key=key,
-                name=spec["name"],
-                color=spec["color"],
-                permissions=list(spec["permissions"]),
-                is_system=True,
-            )
-            db.add(role)
-            roles[key] = role
-            added = True
-    if added:
-        db.flush()
-    return roles
+    missing = [key for key in DEFAULT_ROLES if key not in roles]
+    if not missing:
+        return roles
+    # Race-free: two requests of a store loading its roles at once used to
+    # collide on (tenant, key) and one failed with an IntegrityError.
+    from storeguard.cloud.db import insert_missing
+
+    for key in missing:
+        spec = DEFAULT_ROLES[key]
+        insert_missing(
+            db, Role, tenant_id=tenant_id, key=key, name=spec["name"], color=spec["color"],
+            permissions=list(spec["permissions"]), is_system=True,
+        )
+    db.flush()
+    return {
+        r.key: r
+        for r in db.scalars(
+            select(Role).where(Role.tenant_id == tenant_id).execution_options(populate_existing=True)
+        )
+    }
 
 
 def permissions_of(db: Session, membership: Membership) -> set[str]:

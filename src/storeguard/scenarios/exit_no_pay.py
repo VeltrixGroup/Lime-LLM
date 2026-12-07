@@ -51,6 +51,12 @@ class ExitNoPayScenario:
 
     kind: ClassVar[str] = "exit_no_pay"
     forget_after_sec: ClassVar[float] = 60.0
+    #: At most this much time counts between two sightings of a person. A
+    #: person hidden for 30 s (behind a rack, out of view) used to get all
+    #: 30 s added to the zone they reappeared in — one frame at the checkout
+    #: after that made them "paid". Kept well under the 2 s it takes to "pay";
+    #: frames normally come every 0.1-0.5 s.
+    max_gap_sec: ClassVar[float] = 1.0
 
     def __init__(
         self,
@@ -59,6 +65,7 @@ class ExitNoPayScenario:
         shelf_dwell_sec: float = 1.5,
         checkout_dwell_sec: float = 2.0,
         is_paid: "Callable[[int], bool] | None" = None,
+        add_shelf_dwell: "Callable[[int, float], float] | None" = None,
     ) -> None:
         """Create the scenario for one camera.
 
@@ -73,14 +80,19 @@ class ExitNoPayScenario:
             is_paid: Optional ``track_id -> bool`` lookup of payment seen
                 elsewhere (e.g. at a checkout on another camera, with
                 cross-camera ids); a track it reports as paid never alerts.
+            add_shelf_dwell: Optional ``(track_id, seconds) -> store total``:
+                shelf time is summed over all cameras, so a door camera with
+                only an exit zone still knows the person was at the shelves.
         """
         self.camera = camera
-        self._shelf_zones = [z for z in zones if z.name.startswith("shelf")]
-        self._checkout_zones = [z for z in zones if z.name.startswith("checkout")]
-        self._exit_zones = [z for z in zones if z.name.startswith("exit")]
+        # Zone roles by name prefix, any case ("Checkout 1" is a checkout too).
+        self._shelf_zones = [z for z in zones if z.name.lower().startswith("shelf")]
+        self._checkout_zones = [z for z in zones if z.name.lower().startswith("checkout")]
+        self._exit_zones = [z for z in zones if z.name.lower().startswith("exit")]
         self._shelf_dwell_sec = float(shelf_dwell_sec)
         self._checkout_dwell_sec = float(checkout_dwell_sec)
         self._is_paid = is_paid
+        self._add_shelf_dwell = add_shelf_dwell
         self._state: dict[int, _TrackState] = {}
 
     def reset(self) -> None:
@@ -104,11 +116,13 @@ class ExitNoPayScenario:
         for track in tracks:
             tid = track.track_id
             state = self._state.setdefault(tid, _TrackState())
-            delta = 0.0 if state.last_ts is None else max(0.0, ts - state.last_ts)
+            delta = 0.0 if state.last_ts is None else min(self.max_gap_sec, max(0.0, ts - state.last_ts))
             foot = track.foot
 
-            if any(z.contains(foot, frame_w, frame_h) for z in self._shelf_zones):
-                state.shelf_dwell += delta
+            at_shelf = delta if any(z.contains(foot, frame_w, frame_h) for z in self._shelf_zones) else 0.0
+            state.shelf_dwell += at_shelf
+            if self._add_shelf_dwell is not None:
+                state.shelf_dwell = max(state.shelf_dwell, self._add_shelf_dwell(tid, at_shelf))
             if any(z.contains(foot, frame_w, frame_h) for z in self._checkout_zones):
                 state.checkout_dwell += delta
             in_exit = any(z.contains(foot, frame_w, frame_h) for z in self._exit_zones)

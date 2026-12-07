@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+import time
 from datetime import timedelta
 
 from rich.console import Console
@@ -34,6 +35,42 @@ from storeguard.cloud.models import (
 
 _console = Console(stderr=True)
 
+#: A group becomes the alerts group only while its store's owner is linking
+#: one: "Проверить подключение" on the Settings page opens this window.
+#: Without it, any stranger who added the (public) bot to their own group
+#: got every incident clip of a store that had no group set.
+PAIRING_SEC = 600
+_pairing: dict[str, tuple[float, float]] = {}  # tenant -> (opened at, open until)
+_pairing_lock = threading.Lock()
+
+
+def open_pairing(tenant_id: str, seconds: float = PAIRING_SEC) -> None:
+    """Let a group that adds / writes to the bot become this store's alerts group."""
+    now = time.time()
+    with _pairing_lock:
+        opened, until = _pairing.get(tenant_id, (now, 0.0))
+        if until < now:
+            opened = now  # a new window; an open one keeps its start
+        _pairing[tenant_id] = (opened, now + seconds)
+
+
+def pairing_accepts(tenant_id: str, at: float | None = None) -> bool:
+    """Is linking open for this store, for an update sent at ``at`` (epoch s)?"""
+    now = time.time()
+    with _pairing_lock:
+        opened, until = _pairing.get(tenant_id, (0.0, 0.0))
+    if now > until:
+        return False
+    return at is None or at >= opened - 5
+
+
+def _update_time(upd: dict) -> float | None:
+    for key in ("my_chat_member", "message"):
+        date = (upd.get(key) or {}).get("date")
+        if isinstance(date, (int, float)):
+            return float(date)
+    return None
+
 
 def handle_update(db: Session, cfg: TelegramConfig, upd: dict) -> None:
     """Apply one Telegram update to the database (testable without a network)."""
@@ -41,7 +78,11 @@ def handle_update(db: Session, cfg: TelegramConfig, upd: dict) -> None:
     # unless one is already set ("Проверить подключение" relies on this).
     member = upd.get("my_chat_member") or {}
     for chat in ((member.get("chat") or {}), ((upd.get("message") or {}).get("chat") or {})):
-        if chat.get("type") in ("group", "supergroup") and not cfg.chat_id:
+        if (
+            chat.get("type") in ("group", "supergroup")
+            and not cfg.chat_id
+            and pairing_accepts(cfg.tenant_id, _update_time(upd))
+        ):
             cfg.chat_id = str(chat["id"])
             db.commit()
     msg = upd.get("message") or {}
