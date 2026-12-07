@@ -51,13 +51,32 @@ OPEN_TIMEOUT_SEC = 10.0
 READ_TIMEOUT_SEC = 10.0
 
 
+#: Decoder threads per camera (``STOREGUARD_DECODER_THREADS`` overrides).
+#: FFmpeg's default is one per CPU core, and every thread keeps its own
+#: frame buffers: on a 28-core store PC a 4 MP H.264/H.265 camera took
+#: ~380-470 MB of RAM just to decode, against ~67 MB with 2 threads (measured
+#: on 4 MP test streams). Two threads still decode ~800 frames a second —
+#: far more than one camera sends — and use slightly less CPU.
+DECODER_THREADS = 2
+
+
+def decoder_threads() -> int:
+    try:
+        return max(1, int(os.environ.get("STOREGUARD_DECODER_THREADS") or DECODER_THREADS))
+    except ValueError:
+        return DECODER_THREADS
+
+
 def _timeout_params() -> list[int]:
-    if not hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-        return []
-    return [
-        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(OPEN_TIMEOUT_SEC * 1000),
-        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(READ_TIMEOUT_SEC * 1000),
-    ]
+    params: list[int] = []
+    if hasattr(cv2, "CAP_PROP_N_THREADS"):
+        params += [cv2.CAP_PROP_N_THREADS, decoder_threads()]
+    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        params += [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(OPEN_TIMEOUT_SEC * 1000),
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(READ_TIMEOUT_SEC * 1000),
+        ]
+    return params
 
 
 def _open_ffmpeg(source: str, hw: bool = True) -> cv2.VideoCapture:
@@ -189,6 +208,14 @@ class VideoStream:
             if self._closed or self._latest_seq <= self._taken_seq:
                 return None
             self._taken_seq = self._latest_seq
+            return self._latest
+
+    @property
+    def latest_frame(self) -> np.ndarray | None:
+        """The newest decoded frame of a live source (``None``: not yet / a file)."""
+        if self._grabber is None:
+            return None
+        with self._cond:
             return self._latest
 
     def _grab_loop(self) -> None:
