@@ -54,10 +54,17 @@ if (-not $mutex.WaitOne(0)) {
     exit 0
 }
 
-# Keep 14 days of logs.
-Get-ChildItem $LogDir -Filter "storeguard-*.log" -ErrorAction SilentlyContinue |
-    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-14) } |
+# Keep 14 days of logs - the app's own logs too: they used to grow forever
+# and, over months, fill the disk.
+Get-ChildItem $LogDir -File -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Name -like "storeguard-*.log" -or $_.Name -like "app-*.log") -and
+                   $_.LastWriteTime -lt (Get-Date).AddDays(-14) } |
     Remove-Item -ErrorAction SilentlyContinue
+# docker.log and migrate.log get a few lines on every start: keep them small.
+foreach ($name in @("docker.log", "migrate.log")) {
+    $f = Join-Path $LogDir $name
+    if ((Test-Path $f) -and (Get-Item $f).Length -gt 10MB) { Remove-Item $f -ErrorAction SilentlyContinue }
+}
 
 # The task runs with a minimal PATH: find uv and docker explicitly.
 $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
@@ -71,36 +78,57 @@ function Test-Docker {
     return $LASTEXITCODE -eq 0
 }
 
-# 1. Docker Desktop
-if (-not (Test-Docker)) {
-    $desktop = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
-    if (Test-Path $desktop) {
-        Log "Starting Docker Desktop..."
-        Start-Process $desktop -WindowStyle Hidden
-    } else {
-        Log "Docker Desktop not found at '$desktop' - is it installed?"
+# Steps 1-3; $true when the database is ready.
+function Start-Database {
+    # 1. Docker Desktop
+    if (-not (Test-Docker)) {
+        $desktop = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
+        if (Test-Path $desktop) {
+            Log "Starting Docker Desktop..."
+            Start-Process $desktop -WindowStyle Hidden
+        } else {
+            Log "Docker Desktop not found at '$desktop' - is it installed?"
+        }
+        $deadline = (Get-Date).AddMinutes(5)
+        while (-not (Test-Docker)) {
+            if ((Get-Date) -gt $deadline) { Log "Docker engine did not start within 5 minutes."; return $false }
+            if (Test-Path $StopFile) { return $false }
+            Start-Sleep -Seconds 5
+        }
     }
-    $deadline = (Get-Date).AddMinutes(5)
-    while (-not (Test-Docker)) {
-        if ((Get-Date) -gt $deadline) { Log "Docker engine did not start within 5 minutes - giving up (the task retries)."; exit 1 }
-        Start-Sleep -Seconds 5
+    Log "Docker engine is up."
+
+    # 2. Postgres
+    $up = $false
+    for ($i = 1; $i -le 5; $i++) {
+        docker compose up -d --wait db *>> (Join-Path $LogDir "docker.log")
+        if ($LASTEXITCODE -eq 0) { $up = $true; break }
+        Log "Postgres did not start (attempt $i/5), retrying in 10 s..."
+        Start-Sleep -Seconds 10
     }
-}
-Log "Docker engine is up."
+    if (-not $up) { Log "Postgres failed to start - see logs\docker.log"; return $false }
+    Log "Postgres is up."
 
-# 2. Postgres
-for ($i = 1; $i -le 5; $i++) {
-    docker compose up -d --wait db *>> (Join-Path $LogDir "docker.log")
-    if ($LASTEXITCODE -eq 0) { break }
-    Log "Postgres did not start (attempt $i/5), retrying in 10 s..."
-    Start-Sleep -Seconds 10
+    # 3. Migrations (no network needed: --no-sync uses the installed packages)
+    & $uv run --no-sync alembic upgrade head *>> (Join-Path $LogDir "migrate.log")
+    if ($LASTEXITCODE -ne 0) { Log "Database migration failed - see logs\migrate.log"; return $false }
+    return $true
 }
-if ($LASTEXITCODE -ne 0) { Log "Postgres failed to start - see logs\docker.log"; exit 1 }
-Log "Postgres is up."
 
-# 3. Migrations (no network needed: --no-sync uses the installed packages)
-& $uv run --no-sync alembic upgrade head *>> (Join-Path $LogDir "migrate.log")
-if ($LASTEXITCODE -ne 0) { Log "Database migration failed - see logs\migrate.log"; exit 1 }
+# Keep trying until the database is ready. The scheduled task's "restart on
+# failure" only covers a task that fails to launch - not this script exiting
+# with an error - so exiting here used to leave the store without the panel
+# and detection until the next sign-in (e.g. after a slow Docker start).
+while (-not (Start-Database)) {
+    if (Test-Path $StopFile) {
+        Log "Stopped (logs\STOP found)."
+        Remove-Item $StopFile -ErrorAction SilentlyContinue
+        $mutex.ReleaseMutex()
+        exit 0
+    }
+    Log "Trying again in 60 s..."
+    Start-Sleep -Seconds 60
+}
 
 # 4. The app, restarted whenever it exits
 if (-not $Config) {

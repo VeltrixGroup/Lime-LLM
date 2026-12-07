@@ -28,7 +28,17 @@ async function load() {
 async function save() {
   try {
     await api("/api/settings/camera-defaults", { method: "PUT", body: { ...d, port: Number(d.port) || 554, stream_path: onlyPath(d.stream_path) } });
-    setStatus("Доступ к камерам сохранён");
+    // Running cameras keep the old login until they restart: restart them,
+    // so a fixed password takes effect now.
+    let restarted = false;
+    try {
+      const live = await api("/live/api/sessions");
+      if ((live.sessions || []).length) {
+        await api("/live/api/session/cloud", { method: "POST", body: {} });
+        restarted = true;
+      }
+    } catch { /* detection isn't on this PC */ }
+    setStatus(restarted ? "Доступ к камерам сохранён, камеры перезапущены" : "Доступ к камерам сохранён");
     load();
   } catch (err) {
     setStatus(err.message, true);

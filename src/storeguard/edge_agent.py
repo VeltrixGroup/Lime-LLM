@@ -10,8 +10,12 @@ the contract's hybrid Cloud+Edge model.
 
 from __future__ import annotations
 
+import json
+import shutil
 import tempfile
 import threading
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,22 +42,36 @@ class CloudAlertSink:
     thread calls ``handle(event, frames, fps)``. Applies the same per-
     ``(camera, kind, person)`` min-gap as the local sink so a burst can't spam the
     cloud, then sends the event metadata and uploads a short clip.
+
+    Nothing is lost while the cloud can't be reached: an event (and its clip)
+    that fails to go out is parked in ``outbox_dir`` and re-sent every
+    :attr:`retry_every_sec`, oldest first. Before, an internet outage at the
+    store lost every incident for good, and a failed clip upload deleted the
+    only copy of the clip.
     """
 
     min_gap_sec = 10.0
     clip_fps = 10.0
+    retry_every_sec = 30.0
 
     def __init__(
         self,
         client: CloudClient,
         camera_ids: dict[str, str],
         clip_dir: str | None = None,
+        outbox_dir: str | Path | None = None,
+        start_retry: bool = True,
     ) -> None:
         self._client = client
         self._camera_ids = camera_ids  # camera name -> cloud camera id
         self._last_sent: dict[tuple, float] = {}
         self._lock = threading.Lock()
         self._clip_dir = Path(clip_dir or tempfile.mkdtemp(prefix="storeguard-agent-"))
+        self._outbox = Path(outbox_dir) if outbox_dir is not None else Path("data") / "agent_outbox"
+        self._outbox_lock = threading.Lock()
+        self._stop = threading.Event()
+        if start_retry:
+            threading.Thread(target=self._retry_loop, name="agent-outbox", daemon=True).start()
 
     def handle(
         self, event: "Event", frames: list["np.ndarray"], fps: float | None = None
@@ -65,36 +83,101 @@ class CloudAlertSink:
                 return
             self._last_sent[key] = event.ts
 
-        camera_id = self._camera_ids.get(event.camera)
-        person_id = (event.extra or {}).get("person_id")
-        iso = datetime.fromtimestamp(event.ts).astimezone().isoformat()
+        payload = {
+            "kind": event.kind,
+            "message": event.message,
+            "camera_id": self._camera_ids.get(event.camera),
+            "person_id": (event.extra or {}).get("person_id"),
+            "track_id": event.track_id,
+            "score": event.score,
+            "ts": datetime.fromtimestamp(event.ts).astimezone().isoformat(),
+        }
+        clip_path: Path | None = None
+        if frames:
+            self._clip_dir.mkdir(parents=True, exist_ok=True)
+            clip_path = self._clip_dir / f"{event.kind}_{int(event.ts)}_{uuid.uuid4().hex[:6]}.mp4"
+            if not write_mp4_clip(clip_path, frames, fps, fallback_fps=self.clip_fps):
+                clip_path = None
+        ok, event_id = self._send(payload, clip_path, None)
+        if ok:
+            if clip_path is not None:
+                clip_path.unlink(missing_ok=True)
+        else:
+            self._park(payload, clip_path, event_id)
+
+    # -- delivery ---------------------------------------------------------
+
+    def _send(
+        self, payload: dict, clip_path: Path | None, event_id: str | None
+    ) -> tuple[bool, str | None]:
+        """Send the event (unless already sent: ``event_id``), then its clip."""
         try:
-            created = self._client.send_event(
-                event.kind,
-                message=event.message,
-                camera_id=camera_id,
-                person_id=person_id,
-                track_id=event.track_id,
-                score=event.score,
-                ts=iso,
-            )
+            if event_id is None:
+                created = self._client.send_event(payload["kind"], **{
+                    k: v for k, v in payload.items() if k != "kind"
+                })
+                if not created:
+                    return True, None  # the store turned this incident type off
+                event_id = created["id"]
+            if clip_path is not None and clip_path.is_file():
+                self._client.upload_clip(event_id, clip_path)
         except Exception as exc:  # noqa: BLE001 - delivery must never crash the pipeline
             _console.log(
-                f"[red]CloudAlertSink: send_event failed ({event.kind}): {exc}[/red]"
+                f"[yellow]CloudAlertSink: {payload['kind']} not delivered yet ({exc}); "
+                "kept to send again.[/yellow]"
             )
-            return
+            return False, event_id
+        return True, event_id
 
-        if not frames:
-            return
-        clip_path = self._clip_dir / f"{event.kind}_{int(event.ts)}.mp4"
-        if not write_mp4_clip(clip_path, frames, fps, fallback_fps=self.clip_fps):
-            return
-        try:
-            self._client.upload_clip(created["id"], clip_path)
-        except Exception as exc:  # noqa: BLE001
-            _console.log(f"[red]CloudAlertSink: upload_clip failed: {exc}[/red]")
-        finally:
-            clip_path.unlink(missing_ok=True)
+    def _park(self, payload: dict, clip_path: Path | None, event_id: str | None) -> None:
+        """Keep an undelivered event (and its clip) on disk for :meth:`retry_pending`."""
+        with self._outbox_lock:
+            item = self._outbox / f"{int(time.time() * 1000):015d}-{uuid.uuid4().hex[:6]}"
+            item.mkdir(parents=True, exist_ok=True)
+            if clip_path is not None and clip_path.is_file():
+                shutil.move(str(clip_path), item / "clip.mp4")
+            (item / "event.json").write_text(
+                json.dumps({"payload": payload, "event_id": event_id}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+    def pending(self) -> int:
+        """Events waiting in the outbox."""
+        return len(list(self._outbox.glob("*/event.json"))) if self._outbox.is_dir() else 0
+
+    def retry_pending(self) -> int:
+        """Re-send parked events, oldest first; stop at the first failure. Returns sent."""
+        sent = 0
+        with self._outbox_lock:
+            items = sorted(p.parent for p in self._outbox.glob("*/event.json")) if self._outbox.is_dir() else []
+        for item in items:
+            try:
+                data = json.loads((item / "event.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                shutil.rmtree(item, ignore_errors=True)
+                continue
+            clip = item / "clip.mp4"
+            ok, event_id = self._send(data["payload"], clip if clip.is_file() else None, data.get("event_id"))
+            if not ok:
+                if event_id and event_id != data.get("event_id"):
+                    data["event_id"] = event_id  # the event got through; only the clip is left
+                    (item / "event.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                break  # the cloud is still unreachable: try again later
+            shutil.rmtree(item, ignore_errors=True)
+            sent += 1
+        return sent
+
+    def _retry_loop(self) -> None:
+        while not self._stop.wait(self.retry_every_sec):
+            try:
+                sent = self.retry_pending()
+                if sent:
+                    _console.log(f"[green]CloudAlertSink: delivered {sent} queued event(s).[/green]")
+            except Exception as exc:  # noqa: BLE001
+                _console.log(f"[yellow]CloudAlertSink: outbox retry failed: {exc}[/yellow]")
+
+    def close(self) -> None:
+        self._stop.set()
 
 
 def build_appcfg(
@@ -146,10 +229,23 @@ def run_edge_agent(
     forever; the runner reconnects dropped streams on its own.
     """
     client = CloudClient(server, token)
-    hb = client.heartbeat()
+    # The cloud may be unreachable when the store PC boots (internet still
+    # down): keep trying instead of exiting with nobody to restart us.
+    delay = 10.0
+    while True:
+        try:
+            hb = client.heartbeat()
+            cfg_data = client.get_config()
+            break
+        except Exception as exc:  # noqa: BLE001
+            _console.print(
+                f"[yellow]Cloud not reachable ({exc}); trying again in {delay:.0f} s "
+                "(Ctrl+C to stop).[/yellow]"
+            )
+            time.sleep(delay)
+            delay = min(300.0, delay * 2)
     _console.print(f"[green]Enrolled[/green] — tenant {hb.get('tenant_id')}")
 
-    cfg_data = client.get_config()
     all_cams = cfg_data.get("cameras", [])
     id_by_name = {c["name"]: c["id"] for c in all_cams}
     enabled = [c for c in all_cams if c.get("enabled", True)]

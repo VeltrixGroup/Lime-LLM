@@ -29,13 +29,15 @@ class PaymentStatusTracker:
     """Track paid / not-paid status per person id using checkout zones."""
 
     forget_after_sec: float = 60.0
+    #: Same cap as ExitNoPayScenario.max_gap_sec: time out of view doesn't count.
+    max_gap_sec: float = 1.0
 
     def __init__(
         self,
         zones: list["Zone"],
         checkout_dwell_sec: float = 2.0,
     ) -> None:
-        self._checkout_zones = [z for z in zones if z.name.startswith("checkout")]
+        self._checkout_zones = [z for z in zones if z.name.lower().startswith("checkout")]
         self._all_zones = list(zones)
         self._checkout_dwell_sec = float(checkout_dwell_sec)
         self._state: dict[int, _PayState] = {}
@@ -61,7 +63,7 @@ class PaymentStatusTracker:
         for track in tracks:
             tid = track.track_id
             state = self._state.setdefault(tid, _PayState())
-            delta = 0.0 if state.last_ts is None else max(0.0, ts - state.last_ts)
+            delta = 0.0 if state.last_ts is None else min(self.max_gap_sec, max(0.0, ts - state.last_ts))
             foot = track.foot
 
             if any(z.contains(foot, frame_w, frame_h) for z in self._checkout_zones):

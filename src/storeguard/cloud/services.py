@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from storeguard.cloud import lime_crm, telegram
 from storeguard.cloud.auth import permissions_of
+from storeguard.cloud.db import insert_missing
 from storeguard.cloud.models import (
     CANDIDATE_PENDING,
     AlertRules,
@@ -73,15 +74,18 @@ def local_to_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+#: Serialises incident numbering within this process (see record_event).
+_NUMBER_LOCK = threading.Lock()
+
+
 # ---- rules ----
 
 
 def ensure_rules(db: Session, tenant_id: str) -> AlertRules:
     rules = db.get(AlertRules, tenant_id)
     if rules is None:
-        rules = AlertRules(tenant_id=tenant_id)
-        db.add(rules)
-        db.flush()
+        insert_missing(db, AlertRules, tenant_id=tenant_id)
+        rules = db.get(AlertRules, tenant_id, populate_existing=True)
     return rules
 
 
@@ -140,7 +144,27 @@ def record_event(
         select(Employee.id).where(Employee.id == employee_id, Employee.tenant_id == tenant_id)
     ) is None:
         raise ValueError("employee_id is not in this tenant")
-    number = (db.scalar(select(func.max(Event.number)).where(Event.tenant_id == tenant_id)) or 0) + 1
+    # Numbers are per store and must not repeat: when many cameras report at
+    # once (all going offline together) several incidents got the same "#N".
+    # One lock for this process (the store PC), plus the store's row locked
+    # on Postgres for several processes; held until the commit below.
+    # End this session's read transaction first: on SQLite a thread waiting
+    # for the lock while holding a read lock keeps the lock holder from
+    # committing ("database is locked").
+    db.commit()
+    _NUMBER_LOCK.acquire()
+    try:
+        db.execute(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
+        number = (db.scalar(select(func.max(Event.number)).where(Event.tenant_id == tenant_id)) or 0) + 1
+        ev = _new_event(db, tenant_id, number, camera_id, camera_name, person_id, kind, message,
+                        track_id, score, ts, employee_id, duration_sec)
+    finally:
+        _NUMBER_LOCK.release()
+    return ev
+
+
+def _new_event(db, tenant_id, number, camera_id, camera_name, person_id, kind, message,
+               track_id, score, ts, employee_id, duration_sec) -> Event:
     ev = Event(
         tenant_id=tenant_id,
         number=number,
@@ -460,7 +484,10 @@ def record_candidate(db: Session, tenant_id: str, payload: dict[str, Any]) -> St
     """Upsert a "new face in a staff zone" by edge identity; skip known people."""
     person_id = str(payload["person_id"])[:64]
     crop = payload.get("crop_jpeg_b64")
-    crop_bytes = base64.b64decode(crop) if crop else None
+    try:
+        crop_bytes = base64.b64decode(crop, validate=True) if crop else None
+    except ValueError:  # binascii.Error: a broken crop must not lose the candidate
+        crop_bytes = None
     cand = db.scalar(
         select(StaffCandidate).where(
             StaffCandidate.tenant_id == tenant_id, StaffCandidate.person_id == person_id

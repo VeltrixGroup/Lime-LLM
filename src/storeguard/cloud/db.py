@@ -117,3 +117,22 @@ def add_missing_columns(engine: Engine) -> list[str]:
                 conn.execute(text(ddl))
                 added.append(f"{table.name}.{col.name}")
     return added
+
+
+def insert_missing(db: Session, model, **values) -> None:
+    """``INSERT ... ON CONFLICT DO NOTHING`` (Postgres and SQLite).
+
+    For get-or-create rows that two requests may create at the same moment
+    (many cameras reporting at once): the loser of the race used to get an
+    IntegrityError and its event was lost. Read the row afterwards.
+    """
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    else:  # pragma: no cover — other databases: plain insert
+        db.add(model(**values))
+        db.flush()
+        return
+    db.execute(insert(model).values(**values).on_conflict_do_nothing())

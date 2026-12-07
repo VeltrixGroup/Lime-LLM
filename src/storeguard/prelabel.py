@@ -57,19 +57,30 @@ class PrelabelSummary:
         return sum(s for s, _ in self.worst) / len(self.worst) if self.worst else 0.0
 
 
+def _reviewed(meta: dict) -> bool:
+    """A person already approved or rejected this frame on «Обучение ИИ»."""
+    return bool((meta.get("review") or {}).get("status"))
+
+
 def pending_frames(root: str | Path, redo: bool = False) -> list[Path]:
-    """Saved frames (``.jpg`` with its ``.json``) not pre-labelled yet, oldest first."""
+    """Saved frames (``.jpg`` with its ``.json``) not pre-labelled yet, oldest first.
+
+    Frames a person has reviewed are never pre-labelled again, not even with
+    ``redo``: their labels are the reviewer's, and the teacher's guesses
+    used to overwrite them — fine-tuning then trained on machine guesses
+    while the page still showed the frame as approved.
+    """
     out = []
     for jpg in sorted(Path(root).rglob("*.jpg")):
         meta_path = jpg.with_suffix(".json")
         if not meta_path.is_file():
             continue
-        if not redo:
-            try:
-                if "teacher" in json.loads(meta_path.read_text(encoding="utf-8")):
-                    continue
-            except (OSError, ValueError):
-                continue  # unreadable metadata: leave it alone
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # unreadable metadata: leave it alone
+        if _reviewed(meta) or (not redo and "teacher" in meta):
+            continue
         out.append(jpg)
     return out
 
@@ -202,6 +213,8 @@ def prelabel(
 def _save(jpg: Path, boxes: np.ndarray, model_name: str, imgsz: int, conf: float) -> float:
     meta_path = jpg.with_suffix(".json")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if _reviewed(meta):
+        return 0.0  # reviewed while this run was busy: the reviewer's labels stay
     w, h = _image_size(jpg)
     teacher = [[round(float(v), 1) for v in b[:4]] + [round(float(b[4]), 3)] for b in boxes]
     live = [p["box"] for p in meta.get("people", [])]

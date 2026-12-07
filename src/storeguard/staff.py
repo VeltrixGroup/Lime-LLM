@@ -21,6 +21,7 @@ store context pushes to the cloud every ~30 s.
 from __future__ import annotations
 
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -186,6 +187,8 @@ class StoreActivity:
 
     def __init__(self, gallery: StaffGallery) -> None:
         self.gallery = gallery
+        #: Tags this run's person ids for the cloud (see the candidates below).
+        self.run_id = uuid.uuid4().hex[:8]
         self.open_time = "00:00"
         self.close_time = "23:59"
         self._lock = threading.Lock()
@@ -307,7 +310,10 @@ class StoreActivity:
                     ):
                         v.candidate_sent = True
                         self._candidates.append({
-                            "person_id": str(o.gid),
+                            # Ids restart at 1 whenever the cameras restart;
+                            # the cloud keys candidates by this, and treated a
+                            # new person "3" as the old, already decided "3".
+                            "person_id": f"{self.run_id}-{o.gid}",
                             "zone": v.staff_zone,
                             "embedding": [float(x) for x in v.feature],
                             "crop": v.best_crop,
