@@ -70,6 +70,8 @@ from storeguard.cloud.schemas import (
     AgentKeyCreateRequest,
     AgentKeyOut,
     AgentKeysOut,
+    CameraCheck,
+    CameraCheckOut,
     CameraDefaultsIn,
     CameraDefaultsOut,
     CameraIn,
@@ -100,6 +102,8 @@ from storeguard.cloud.schemas import (
     build_camera_source,
     camera_ip,
     camera_label,
+    camera_login,
+    with_login,
     normalize_email,
     normalize_phone,
 )
@@ -114,53 +118,52 @@ from storeguard.cloud.settings import get_settings
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _CLIP_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".jpg", ".jpeg", ".png", ".gif"}
-_CAMERA_TEST_TIMEOUT_SEC = 10.0
+def _probe_camera(source: str) -> CameraCheckOut:
+    """Check a stream and say how far it got (see :mod:`storeguard.rtsp_probe`).
 
-
-def _probe_camera(source: str, timeout_sec: float = _CAMERA_TEST_TIMEOUT_SEC) -> bool:
-    """Try to grab one frame from ``source`` within ``timeout_sec``.
-
-    cv2 is imported lazily (it's a heavy import) so plain cabinet routes that
-    never touch a camera stream stay fast to import. Runs from wherever this
-    cloud process is hosted — only meaningful when it can reach the camera's
-    network (true for a local/on-prem cloud instance; not for one hosted away
-    from the store, where only the edge agent can reach the LAN).
-
-    The actual attempt runs on a background thread so a slow/unreachable host
-    can't block the request past ``timeout_sec`` — ``cv2.VideoCapture()``'s
-    own constructor blocks on connect and ignores our deadline until it
-    returns, which for a dead host can take 30s+ (FFmpeg's own internal
-    timeout). A timed-out probe leaves that thread to finish/die on its own;
-    it's a rare, manually-triggered action, not worth the complexity of a
-    hard cancel.
+    Runs from wherever this cloud process is hosted — only meaningful when
+    it can reach the camera's network (true for a local/on-prem instance;
+    not for one hosted away from the store, where only the edge agent can
+    reach the LAN). Takes at most ~20 s: RTSP answer, then one picture.
     """
-    import os
-    import threading
-    import time
+    from storeguard.rtsp_probe import probe
 
-    import cv2
+    result = probe(source)
+    return CameraCheckOut(ok=result.ok, stage=result.stage, message=result.message)
 
-    os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
-    result: dict[str, bool] = {}
 
-    def _attempt() -> None:
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
-        try:
-            deadline = time.monotonic() + timeout_sec
-            while time.monotonic() < deadline:
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    result["ok"] = True
-                    return
-                time.sleep(0.2)
-            result["ok"] = False
-        finally:
-            cap.release()
+def _make_source(
+    kind: str,
+    defaults: CameraDefaults | None,
+    *,
+    ip: str | None,
+    source: str | None,
+    port: int | None,
+    stream_path: str,
+    onvif_port: int | None,
+    stream: str,
+    username: str,
+    password: str,
+) -> str:
+    """The RTSP link detection opens, for a camera of ``kind``.
 
-    thread = threading.Thread(target=_attempt, daemon=True)
-    thread.start()
-    thread.join(timeout_sec)
-    return result.get("ok", False)
+    "onvif" asks the camera over the network (a few seconds) and raises
+    :class:`~storeguard.cloud.onvif.OnvifError` with the reason if it can't.
+    """
+    if kind == "rtsp":
+        if not source:
+            raise HTTPException(status_code=422, detail="source is required")
+        return source
+    if not ip:
+        raise HTTPException(status_code=422, detail="ip is required")
+    if kind == "hikvision":
+        return build_camera_source(
+            ip, defaults, port=port, stream_path=stream_path, username=username, password=password
+        )
+    from storeguard.cloud import onvif
+
+    user, pw = camera_login(username, password, defaults)
+    return onvif.get_rtsp_url(ip, onvif_port or onvif.DEFAULT_PORT, user, pw, stream or "main")
 
 
 def _slugify(name: str) -> str:
@@ -233,10 +236,86 @@ def _camera_out(cam: Camera, with_source: bool = True) -> CameraOut:
         source=cam.source if with_source else camera_label(cam.source),
         label=camera_label(cam.source),
         ip=camera_ip(cam.source),
+        kind=cam.kind or "rtsp",
+        username=cam.username or "",
+        password_set=bool(cam.password),
+        port=cam.port,
+        stream_path=cam.stream_path or "",
+        onvif_port=cam.onvif_port,
+        stream=cam.stream or "main",
         process_every=cam.process_every,
         enabled=cam.enabled,
         zones=[ZoneOut(id=z.id, name=z.name, points=z.points) for z in cam.zones],
     )
+
+
+_CONNECTION_FIELDS = frozenset(
+    {"kind", "source", "ip", "port", "stream_path", "onvif_port", "stream", "username", "password"}
+)
+
+
+def _update_connection(db: Session, cam: Camera, body: CameraUpdate, tenant_id: str) -> None:
+    """Apply a PATCH's connection fields; rebuild the link only if something changed.
+
+    Only a real change goes back to the camera (an ONVIF one is asked again),
+    so renaming a camera or editing its zones works while it is offline.
+    Older clients send just ``ip`` (rebuild from the shared login) or just
+    ``source`` (a ready link): both still work.
+    """
+    sent = body.model_fields_set & _CONNECTION_FIELDS
+    if not sent:
+        return
+    kind = body.kind or cam.kind or "rtsp"
+    if "kind" not in sent:
+        if body.ip:
+            kind = cam.kind if cam.kind in ("hikvision", "onvif") else "hikvision"
+        elif body.source:
+            kind = "rtsp"
+    username = (body.username or "") if "username" in sent else (cam.username or "")
+    if body.password:
+        password = body.password
+    elif username and username == cam.username:
+        password = cam.password  # an empty password field keeps the saved one
+    else:
+        password = ""
+    new = {
+        "kind": kind,
+        "ip": body.ip or camera_ip(cam.source),
+        "source": body.source if kind == "rtsp" and body.source else None,
+        "port": (body.port if "port" in sent else cam.port) if kind == "hikvision" else None,
+        "stream_path": ((body.stream_path or "") if "stream_path" in sent else (cam.stream_path or ""))
+        if kind == "hikvision" else "",
+        "onvif_port": (body.onvif_port if "onvif_port" in sent else cam.onvif_port)
+        if kind == "onvif" else None,
+        "stream": body.stream or cam.stream or "main",
+        "username": username if kind != "rtsp" else "",
+        "password": password if kind != "rtsp" and username else "",
+    }
+    old = {
+        "kind": cam.kind, "ip": camera_ip(cam.source), "source": None,
+        "port": cam.port, "stream_path": cam.stream_path or "", "onvif_port": cam.onvif_port,
+        "stream": cam.stream or "main", "username": cam.username or "", "password": cam.password or "",
+    }
+    if new["source"] == cam.source:
+        new["source"] = None
+    if new == old:
+        return
+    from storeguard.cloud.onvif import OnvifError
+
+    if kind == "rtsp":
+        source = new["source"] or cam.source
+    else:
+        try:
+            source = _make_source(
+                kind, db.get(CameraDefaults, tenant_id), ip=new["ip"], source=None,
+                port=new["port"], stream_path=new["stream_path"], onvif_port=new["onvif_port"],
+                stream=new["stream"], username=new["username"], password=new["password"],
+            )
+        except OnvifError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from None
+    cam.source = source
+    for field in ("kind", "port", "stream_path", "onvif_port", "stream", "username", "password"):
+        setattr(cam, field, new[field])
 
 
 def _get_camera(db: Session, tenant_id: str, camera_id: str) -> Camera:
@@ -681,13 +760,26 @@ def create_cloud_app(
         db: Session = Depends(get_db),
         owner: Membership = Depends(require_perm("cams_edit")),
     ) -> CameraOut:
-        if body.source:
-            source = body.source
-        else:
-            # IP-only add: build the RTSP URL from the tenant's saved defaults
-            # (username/password/port/stream path) instead of a typed-out URL.
-            defaults = db.get(CameraDefaults, owner.tenant_id)
-            source = build_camera_source(body.ip, defaults)
+        from storeguard.cloud.onvif import OnvifError
+
+        kind = body.kind or "hikvision"
+        username = body.username or ""
+        password = (body.password or "") if username else ""
+        conn = {
+            "port": body.port if kind == "hikvision" else None,
+            "stream_path": (body.stream_path or "") if kind == "hikvision" else "",
+            "onvif_port": body.onvif_port if kind == "onvif" else None,
+            "stream": body.stream or "main",
+        }
+        try:
+            # Hikvision / ONVIF by IP: port, path and login fall back to the
+            # tenant's saved defaults; ONVIF asks the camera for its link.
+            source = _make_source(
+                kind, db.get(CameraDefaults, owner.tenant_id), ip=body.ip, source=body.source,
+                username=username, password=password, **conn,
+            )
+        except OnvifError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from None
         name = body.name.strip() or (body.ip or camera_label(source))[:120]
         if (
             db.scalar(
@@ -704,8 +796,12 @@ def create_cloud_app(
             tenant_id=owner.tenant_id,
             name=name,
             source=source,
+            kind=kind,
+            username=username if kind != "rtsp" else "",
+            password=password if kind != "rtsp" else "",
             process_every=body.process_every,
             enabled=body.enabled,
+            **conn,
         )
         for z in body.zones:
             cam.zones.append(
@@ -746,13 +842,7 @@ def create_cloud_app(
                     status_code=409, detail="a camera with this name already exists"
                 )
             cam.name = new_name
-        if body.ip:
-            # IP edit: rebuild the URL with the tenant's shared login/port/path.
-            cam.source = build_camera_source(
-                body.ip, db.get(CameraDefaults, owner.tenant_id)
-            )
-        elif body.source is not None:
-            cam.source = body.source
+        _update_connection(db, cam, body, owner.tenant_id)
         if body.process_every is not None:
             cam.process_every = body.process_every
         if body.enabled is not None:
@@ -794,9 +884,40 @@ def create_cloud_app(
         db: Session = Depends(get_db),
         owner: Membership = Depends(require_perm("cams_edit")),
     ) -> dict:
-        """Try to open the camera's stream and grab one frame (owner only)."""
+        """Check the camera's saved stream: answer, login, path, one picture (owner only)."""
         cam = _get_camera(db, owner.tenant_id, camera_id)
-        return {"ok": _probe_camera(cam.source)}
+        return _probe_camera(cam.source).model_dump()
+
+    @app.post("/api/cameras/check", response_model=CameraCheckOut)
+    def check_camera(
+        body: CameraCheck,
+        db: Session = Depends(get_db),
+        owner: Membership = Depends(require_perm("cams_edit")),
+    ) -> CameraCheckOut:
+        """Check the add/edit form's settings before saving them."""
+        from storeguard.cloud.onvif import OnvifError
+
+        stored = _get_camera(db, owner.tenant_id, body.camera_id) if body.camera_id else None
+        kind = body.kind or "hikvision"
+        username = body.username if body.username is not None else (stored.username if stored else "")
+        password = body.password or ""
+        if not password and stored is not None and username and username == stored.username:
+            password = stored.password  # the form leaves a saved password empty
+        try:
+            source = _make_source(
+                kind, db.get(CameraDefaults, owner.tenant_id),
+                ip=body.ip or (camera_ip(stored.source) if stored else None),
+                source=body.source or (stored.source if stored and kind == "rtsp" else None),
+                port=body.port,
+                stream_path=body.stream_path or "",
+                onvif_port=body.onvif_port,
+                stream=body.stream or "main",
+                username=username,
+                password=password,
+            )
+        except OnvifError as exc:
+            return CameraCheckOut(ok=False, stage=exc.stage, message=exc.message)
+        return _probe_camera(source)
 
     # ---- camera defaults (cabinet side, owner-only) ----
     #
@@ -841,14 +962,22 @@ def create_cloud_app(
         password = body.password.strip()
         if password:  # an empty password in the request keeps the stored one
             cfg.password = password
-        # One login/password/port/path for every camera: re-point each camera
-        # that is addressed by IP so a changed password reaches all of them.
+        # Re-point the cameras that use the shared login (and, for Hikvision
+        # ones, the shared port/path) so a changed password reaches all of
+        # them. Cameras with their own login, and ready RTSP links, are left
+        # alone — saving the shared password used to overwrite those too.
+        shared_login = camera_login("", "", cfg)
         for cam in db.scalars(
             select(Camera).where(Camera.tenant_id == owner.tenant_id)
         ):
             ip = camera_ip(cam.source)
-            if ip and _is_ip(ip):
-                cam.source = build_camera_source(ip, cfg)
+            if cam.kind == "hikvision" and ip and _is_ip(ip):
+                cam.source = build_camera_source(
+                    ip, cfg, port=cam.port, stream_path=cam.stream_path,
+                    username=cam.username, password=cam.password,
+                )
+            elif cam.kind == "onvif" and not cam.username:
+                cam.source = with_login(cam.source, *shared_login)
         db.commit()
         return _camera_defaults_out(cfg)
 

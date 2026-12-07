@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../api";
 import { setStatus } from "../store";
 import Modal from "./Modal.vue";
@@ -8,12 +8,54 @@ const props = defineProps({ camera: Object, sessionId: String });
 const emit = defineEmits(["close", "saved"]);
 
 const isNew = !props.camera;
+const cam = props.camera || {};
+const TYPES = [
+  { key: "hikvision", label: "Hikvision" },
+  { key: "onvif", label: "ONVIF — другие марки" },
+  { key: "rtsp", label: "Ссылка RTSP" },
+];
 const form = reactive({
-  name: props.camera?.name || "",
-  ip: props.camera?.ip || "",
-  process_every: props.camera?.process_every || 1,
+  name: cam.name || "",
+  kind: cam.kind || "hikvision",
+  ip: cam.ip || "",
+  source: cam.kind === "rtsp" ? cam.source || "" : "",
+  port: cam.port || "",
+  stream_path: cam.stream_path || "",
+  onvif_port: cam.onvif_port || "",
+  stream: cam.stream || "main",
+  ownLogin: Boolean(cam.username),
+  username: cam.username || "",
+  password: "",
+  process_every: cam.process_every || 1,
   enabled: props.camera ? props.camera.enabled : true,
 });
+const shared = ref(null); // the store's shared login ("Доступ к камерам")
+const check = ref(null); // { ok, stage, message } of the last check
+onMounted(async () => {
+  try {
+    shared.value = await api("/api/settings/camera-defaults");
+  } catch { /* the form works without it */ }
+});
+
+// What goes to the server: only the fields of the chosen type.
+function connection() {
+  const c = { kind: form.kind };
+  if (form.kind === "rtsp") {
+    c.source = form.source;
+    return c;
+  }
+  c.ip = form.ip;
+  if (form.kind === "hikvision") {
+    c.port = Number(form.port) || null;
+    c.stream_path = form.stream_path;
+  } else {
+    c.onvif_port = Number(form.onvif_port) || null;
+    c.stream = form.stream;
+  }
+  c.username = form.ownLogin ? form.username : "";
+  if (form.ownLogin && form.password) c.password = form.password;
+  return c;
+}
 
 // Zone roles go by the name's first word (what the detector understands).
 const KINDS = [
@@ -51,16 +93,16 @@ async function save() {
   if (bad) return setStatus(`В зоне «${bad.name}» нужно минимум 3 точки`, true);
   busy.value = true;
   try {
-    const base = { name: form.name, process_every: Number(form.process_every) || 1, enabled: form.enabled };
-    let cam;
+    const base = { name: form.name, process_every: Number(form.process_every) || 1, enabled: form.enabled, ...connection() };
+    let saved;
     if (isNew) {
-      cam = await api("/api/cameras", { method: "POST", body: { ...base, ip: form.ip, zones: zones.value } });
+      saved = await api("/api/cameras", { method: "POST", body: { ...base, zones: zones.value } });
     } else {
-      cam = await api(`/api/cameras/${props.camera.id}`, { method: "PATCH", body: { ...base, ip: form.ip } });
+      saved = await api(`/api/cameras/${props.camera.id}`, { method: "PATCH", body: base });
       await api(`/api/cameras/${props.camera.id}/zones`, { method: "PUT", body: { zones: zones.value } });
     }
     setStatus(isNew ? "Камера добавлена" : "Камера сохранена");
-    emit("saved", cam);
+    emit("saved", saved);
   } catch (err) {
     setStatus(err.message, true);
   } finally {
@@ -68,13 +110,16 @@ async function save() {
   }
 }
 
+// Checks what is in the form now — before saving, too.
 async function test() {
   testing.value = true;
+  check.value = null;
   try {
-    const res = await api(`/api/cameras/${props.camera.id}/test`, { method: "POST" });
-    setStatus(res.ok ? "Поток открывается" : "Не удалось подключиться — проверьте IP, логин и пароль", !res.ok);
+    check.value = await api("/api/cameras/check", {
+      method: "POST", body: { ...connection(), camera_id: props.camera?.id || null },
+    });
   } catch (err) {
-    setStatus(err.message, true);
+    check.value = { ok: false, message: err.message };
   } finally {
     testing.value = false;
   }
@@ -102,9 +147,54 @@ async function remove() {
 
     <form v-if="tab === 'main'" class="form" @submit.prevent="save">
       <label class="field light">Название<input v-model.trim="form.name" type="text" maxlength="120" placeholder="Например, Касса 1–2" /></label>
-      <label class="field light">IP-адрес камеры
-        <input v-model.trim="form.ip" type="text" inputmode="decimal" placeholder="192.168.1.64" required />
-        <span class="hint">Логин, пароль, порт и путь потока — общие для всех камер, задаются в «Доступ к камерам».</span></label>
+      <div class="field light">Тип камеры
+        <div class="seg" style="margin-top: 6px">
+          <button v-for="t in TYPES" :key="t.key" type="button" :class="{ on: form.kind === t.key }"
+                  @click="form.kind = t.key; check = null">{{ t.label }}</button>
+        </div>
+        <span v-if="form.kind === 'onvif'" class="hint">Камера сама сообщит адрес видео. ONVIF должен быть включён в камере.</span>
+        <span v-else-if="form.kind === 'rtsp'" class="hint">Для камер, где известна готовая ссылка на поток.</span>
+      </div>
+
+      <label v-if="form.kind === 'rtsp'" class="field light">Ссылка на поток
+        <input v-model.trim="form.source" type="text" placeholder="rtsp://логин:пароль@192.168.1.64:554/..." required /></label>
+
+      <template v-else>
+        <label class="field light">IP-адрес камеры
+          <input v-model.trim="form.ip" type="text" inputmode="decimal" placeholder="192.168.1.64" required /></label>
+        <div v-if="form.kind === 'hikvision'" class="grid2">
+          <label class="field light">Порт RTSP
+            <input v-model.number="form.port" type="number" min="1" max="65535" :placeholder="`${shared?.port || 554} (общий)`" /></label>
+          <label class="field light">Путь потока
+            <input v-model.trim="form.stream_path" type="text" :placeholder="`общий: ${shared?.stream_path || '/ch1/main/av_stream'}`" />
+            <span class="hint">Пусто — общий. Доп. поток (легче для ПК): /Streaming/Channels/102</span></label>
+        </div>
+        <div v-else class="grid2">
+          <label class="field light">ONVIF-порт
+            <input v-model.number="form.onvif_port" type="number" min="1" max="65535" placeholder="80" />
+            <span class="hint">Обычно 80; у некоторых камер 8000, 8080 или 2020.</span></label>
+          <label class="field light">Поток
+            <select v-model="form.stream" class="input">
+              <option value="main">Основной (лучше качество)</option>
+              <option value="sub">Дополнительный (легче для ПК)</option>
+            </select></label>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 10px">
+          <input v-model="form.ownLogin" type="checkbox" class="big" />Свой логин и пароль для этой камеры</label>
+        <span v-if="!form.ownLogin" class="hint">Используется общий логин{{ shared?.username ? ` «${shared.username}»` : "" }} из «Доступ к камерам».</span>
+        <div v-else class="grid2">
+          <label class="field light">Логин<input v-model.trim="form.username" type="text" autocomplete="off" required /></label>
+          <label class="field light">Пароль<input v-model="form.password" type="password" autocomplete="new-password"
+                 :placeholder="cam.password_set && cam.username === form.username ? 'не менять' : ''" /></label>
+        </div>
+        <span v-if="form.kind === 'onvif' && form.ownLogin" class="hint">У Hikvision и многих других камер пользователь ONVIF отдельный — создаётся в настройках камеры, раздел ONVIF.</span>
+      </template>
+
+      <div v-if="check" class="card" :style="{ padding: '10px 14px', borderColor: check.ok ? 'var(--accent)' : 'var(--alert)' }">
+        <strong :style="{ color: check.ok ? 'var(--accent)' : 'var(--alert)' }">{{ check.ok ? "Подключение работает" : "Не подключается" }}</strong>
+        <span style="font-size: 14px">{{ check.message }}</span>
+      </div>
       <div class="grid2">
         <label class="field light">Анализировать каждый N-й кадр
           <input v-model.number="form.process_every" type="number" min="1" max="100" /></label>
@@ -112,7 +202,7 @@ async function remove() {
       </div>
       <div class="actions" style="justify-content: space-between">
         <div class="actions">
-          <button v-if="!isNew" class="btn sm" type="button" :disabled="testing" @click="test">{{ testing ? "Проверяем…" : "Проверить поток" }}</button>
+          <button class="btn sm" type="button" :disabled="testing" @click="test">{{ testing ? "Проверяем… до 20 с" : "Проверить подключение" }}</button>
           <button v-if="!isNew" class="btn sm danger-ghost" type="button" @click="remove">Удалить</button>
         </div>
         <button class="btn primary" type="submit" :disabled="busy">Сохранить</button>

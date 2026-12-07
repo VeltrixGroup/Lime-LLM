@@ -18,6 +18,7 @@ built once per machine. Anything that goes wrong falls back to the ``.pt``.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import threading
@@ -73,6 +74,44 @@ def cached_path(weights: str, device: str, imgsz: int) -> Path | None:
     return CACHE_DIR / f"{Path(weights).stem}-{imgsz}-{_gpu_tag()}.engine"
 
 
+def _trt_version() -> str:
+    try:
+        import tensorrt
+
+        return str(tensorrt.__version__)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _failed_marker(dest: Path) -> Path:
+    return dest.with_name(dest.name + ".failed")
+
+
+def failed_before(weights: str, device: str, imgsz: int) -> str | None:
+    """Why the engine build failed last time (``None``: it didn't, or never ran).
+
+    A failed build took ~5 minutes of the GPU at 100% — and with nothing
+    remembered it was tried again on every start of the app, so every
+    restart slowed all cameras to a crawl for minutes and then failed the
+    same way. The automatic build now gives up after one failure per
+    TensorRT version; ``storeguard optimize`` always tries again.
+    """
+    dest = cached_path(weights, device, imgsz)
+    if dest is None:
+        return None
+    marker = _failed_marker(dest)
+    if not marker.exists():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown error"
+    if data.get("tensorrt") != _trt_version():
+        marker.unlink(missing_ok=True)  # TensorRT was updated: worth another try
+        return None
+    return str(data.get("error") or "unknown error")
+
+
 def _export(weights: str, device: str, imgsz: int, dest: Path) -> Path:
     """Run the Ultralytics export and move the result to ``dest``."""
     from ultralytics import YOLO
@@ -100,10 +139,18 @@ def _check(path: Path, device: str, imgsz: int) -> None:
     model.predict([frame, frame], imgsz=imgsz, device=device, verbose=False)
 
 
-def build(weights: str, device: str, imgsz: int, force: bool = False) -> Path | None:
-    """Export (or reuse the cached) optimised model; ``None`` on any failure."""
+def build(
+    weights: str, device: str, imgsz: int, force: bool = False, retry_failed: bool = True
+) -> Path | None:
+    """Export (or reuse the cached) optimised model; ``None`` on any failure.
+
+    ``retry_failed=False`` (the automatic build) skips a build that already
+    failed with this TensorRT version — see :func:`failed_before`.
+    """
     dest = cached_path(weights, device, imgsz)
     if dest is None:
+        return None
+    if not retry_failed and not force and failed_before(weights, device, imgsz) is not None:
         return None
     with _lock:
         if dest.exists() and not force:
@@ -120,12 +167,24 @@ def build(weights: str, device: str, imgsz: int, force: bool = False) -> Path | 
         )
         _export(weights, device, imgsz, dest)
         _check(dest, device, imgsz)
+        _failed_marker(dest).unlink(missing_ok=True)
         _console.print(f"[green]Optimised model ready: {dest} ({time.monotonic() - t0:.0f} s)[/green]")
         return dest
     except Exception as exc:  # noqa: BLE001 - never stop detection over this
-        _console.print(f"[yellow]Model optimisation skipped ({exc}); using {weights}.[/yellow]")
+        _console.print(
+            f"[yellow]Model optimisation skipped ({exc}); using {weights}. It won't be tried "
+            "again automatically — run `storeguard optimize` (.\\make.ps1 optimize) to retry.[/yellow]"
+        )
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True) if dest.is_dir() else dest.unlink(missing_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _failed_marker(dest).write_text(
+                json.dumps({"tensorrt": _trt_version(), "error": str(exc)[:500], "at": time.time()}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
         return None
     finally:
         with _lock:
@@ -138,7 +197,7 @@ def build_in_background(
     """Export on a daemon thread and call ``on_ready(path)`` when it works."""
 
     def _run() -> None:
-        path = build(weights, device, imgsz)
+        path = build(weights, device, imgsz, retry_failed=False)
         if path is not None:
             on_ready(path)
 

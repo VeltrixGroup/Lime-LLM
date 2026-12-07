@@ -9,6 +9,8 @@ const ERRORS = [
   [/permission '([a-z_]+)' required|owner role required/i, "Недостаточно прав для этого действия"],
   [/not authenticated|no active tenant/i, "Войдите заново"],
   [/camera with this name already exists/i, "Камера с таким названием уже есть"],
+  [/^ip is required/i, "Укажите IP-адрес камеры"],
+  [/^source is required/i, "Укажите ссылку на поток rtsp://..."],
   [/cannot (demote|remove) the last owner/i, "Нельзя убрать единственного владельца"],
   [/role is still assigned/i, "Роль назначена пользователям — сначала смените им роль"],
   [/built-in roles can't be deleted/i, "Встроенные роли удалить нельзя"],

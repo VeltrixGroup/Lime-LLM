@@ -49,6 +49,9 @@ class _FakeCapture:
         self.grab()
         return self.retrieve()
 
+    def set(self, prop, value) -> bool:
+        return True
+
     def get(self, prop) -> float:
         return 25.0
 
@@ -60,7 +63,10 @@ def _stream(monkeypatch, interval: float, source: str = "http://cam.local/stream
     clock = _Clock()
     cap = _FakeCapture(clock, interval)
     monkeypatch.setattr(
-        stream, "cv2", SimpleNamespace(VideoCapture=lambda *a, **k: cap, CAP_PROP_FPS=5)
+        stream, "cv2", SimpleNamespace(
+            VideoCapture=lambda *a, **k: cap, CAP_PROP_FPS=5, CAP_FFMPEG=1900,
+            CAP_PROP_BUFFERSIZE=38, error=RuntimeError,
+        )
     )
     monkeypatch.setattr(stream, "time", SimpleNamespace(monotonic=clock.monotonic))
     return VideoStream(source, **kwargs), cap

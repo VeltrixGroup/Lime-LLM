@@ -414,23 +414,31 @@ def create_app(
     def _replace_sessions(
         new: list[DetectionSession], start: bool = False
     ) -> None:
-        """Swap the session registry; stop the old ones outside the lock.
+        """Swap the session registry: stop the old sessions, then start the new.
 
-        With ``start=True`` the new sessions are started while the registry lock
-        is held, so a concurrent replace/stop can't land between registering a
-        session and starting it (which would orphan an unstoppable worker).
+        Old ones first: many cameras allow only one or two viewers at a time,
+        and a new connection opened while the old one is still up was
+        refused — after "restart cameras" such a camera stayed black until
+        a later retry happened to win.
+
+        With ``start=True`` the new sessions are started only if they are
+        still the registered ones (checked under the registry lock), so a
+        concurrent replace/stop that lands in between can't leave an
+        unregistered, unstoppable worker running.
         """
         with app.state.session_lock:
             old = list(app.state.sessions.values())
             app.state.sessions = {s.id: s for s in new}
-            if start:
-                for session in new:
-                    session.start()
         _stop_sessions(old)
         keep = {id(s.context) for s in new}
         for ctx in {id(s.context): s.context for s in old}.values():
             if ctx is not None and id(ctx) not in keep:
                 ctx.stop()
+        if start:
+            with app.state.session_lock:
+                for session in new:
+                    if app.state.sessions.get(session.id) is session:
+                        session.start()
 
     @app.get("/")
     def index() -> FileResponse:
