@@ -503,6 +503,8 @@ class DetectionSession:
         self._action_cfg = action
         self._action_scenarios: list = []
         self._last_raw: np.ndarray | None = None
+        #: The open stream (live cameras: its newest frame serves snapshots).
+        self._stream = None
         self._seen_at: dict[int, float] = {}
         self._identities: CameraIdentities | None = None
         self._payment = PaymentStatusTracker(self._zones, checkout_dwell_sec)
@@ -621,6 +623,9 @@ class DetectionSession:
     def snapshot(self) -> bytes | None:
         """The newest raw frame as JPEG (the "Снимок" button)."""
         raw = self._last_raw
+        if raw is None and self._stream is not None:
+            # Live camera: the reader thread holds the newest frame anyway.
+            raw = getattr(self._stream, "latest_frame", None)
         if raw is not None:
             return _encode_jpeg(raw, 92)
         ring = list(self._ring)
@@ -964,6 +969,7 @@ class DetectionSession:
         # ...and at most max_fps of them a second: analysing every frame of a
         # 25 fps camera doubled the CPU and GPU load for no better tracking.
         stream = VideoStream(self.source, latest_only=self._is_url, max_fps=self._max_fps)
+        self._stream = stream
         is_file = stream.is_file and not self._is_url
         src_fps = stream.fps
         frame_delay = 1.0 / src_fps if is_file else 0.0
@@ -1093,9 +1099,11 @@ class DetectionSession:
                             _TRANSIENT_ERRORS
                         ):
                             self._stats.error = None
-                    # Evidence ring: preview-size JPEGs (see JpegFrames); keep
-                    # the newest raw frame for full-quality snapshots.
-                    self._last_raw = frame
+                    # Evidence ring: preview-size JPEGs (see JpegFrames). A
+                    # file keeps its newest raw frame for full-quality
+                    # snapshots; a live camera's reader already holds it, and
+                    # a second 4 MP copy per camera (~11 MB) isn't needed.
+                    self._last_raw = frame if is_file else None
                     small_jpeg = _encode_jpeg(small)
                     if small_jpeg is not None:
                         self._append_ring(ts, small_jpeg)
@@ -1187,12 +1195,18 @@ class DetectionSession:
                     self._stats.not_paid = len(tracks) - n_paid
                     self._frame_ready.notify_all()
 
+                # Let go of this frame before waiting for the next one: the
+                # reader thread is already decoding the next 4 MP picture, and
+                # holding both kept an extra ~11 MB per camera alive.
+                frame = small = None
+
                 if is_file and frame_delay > 0:
                     elapsed = time.monotonic() - t0
                     sleep_for = frame_delay - elapsed
                     if sleep_for > 0 and self._stop.wait(timeout=sleep_for):
                         break
         finally:
+            self._stream = None
             stream.release()
 
         if not got_any:

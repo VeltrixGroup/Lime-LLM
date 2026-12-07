@@ -226,6 +226,19 @@ The store PC is on the same LAN/WiFi as the cameras, so RTSP works there.
    anything. (`uv run storeguard load --watch` keeps refreshing; the same
    numbers go to the log every 5 minutes.) A camera that shows nobody and
    where nothing moves goes through the detector only about once a second.
+6. **RAM.** Each camera's video decoder uses 2 threads (about 70 MB for a
+   4 MP stream); `STOREGUARD_DECODER_THREADS` in `.env` changes that. FFmpeg
+   would otherwise start one thread per CPU core, ~400 MB per camera on a
+   28-core PC. Docker Desktop's Linux VM (`vmmem` / `vmmemWSL`) only needs a
+   little memory for Postgres but may take up to half of the PC's RAM over
+   time; cap it with a file `%UserProfile%\.wslconfig` containing
+
+   ```ini
+   [wsl2]
+   memory=2GB
+   ```
+
+   then run `wsl --shutdown` and start Docker Desktop again.
 
 **Linux**: same idea — `curl -LsSf https://astral.sh/uv/install.sh | sh`
 (this installs `uv` into `~/.local/bin` of the current user), copy the
