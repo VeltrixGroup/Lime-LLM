@@ -58,6 +58,11 @@ _PREVIEW_MIN_GAP = min_frame_gap(_PREVIEW_MAX_FPS)
 #: as they are, to the cabinet's live view).
 _FRAME_JPEG_QUALITY = 85
 
+#: Widest picture sent for the camera someone is zooming into in the cabinet
+#: (the normal live picture is :data:`_PREVIEW_MAX_WIDTH` wide). 4 MP cameras
+#: (2560 px) go out at their own resolution; bigger ones are scaled to this.
+_ZOOM_MAX_WIDTH = 2560
+
 #: A camera shown as a small tile in the cabinet gets a thumbnail this wide,
 #: a couple of times a second, instead of the full preview picture: a tenth
 #: of the bytes, and the browser has far less to decode.
@@ -620,16 +625,39 @@ class DetectionSession:
                 return self._thumb_jpeg, self._thumb_meta, self._thumb_seq
             return None
 
-    def snapshot(self) -> bytes | None:
-        """The newest raw frame as JPEG (the "Снимок" button)."""
+    def _newest_raw(self) -> np.ndarray | None:
+        """The newest full-size camera frame, without keeping a copy of our own."""
         raw = self._last_raw
         if raw is None and self._stream is not None:
             # Live camera: the reader thread holds the newest frame anyway.
             raw = getattr(self._stream, "latest_frame", None)
+        return raw
+
+    def snapshot(self) -> bytes | None:
+        """The newest raw frame as JPEG (the "Снимок" button)."""
+        raw = self._newest_raw()
         if raw is not None:
             return _encode_jpeg(raw, 92)
         ring = list(self._ring)
         return ring[-1][1] if ring else None
+
+    def full_jpeg(self) -> bytes | None:
+        """The newest frame at up to :data:`_ZOOM_MAX_WIDTH`, for zooming in the cabinet.
+
+        The live picture is only :data:`_PREVIEW_MAX_WIDTH` wide: zoomed in, it
+        would be a blur of big pixels. Encoded only while someone zooms into
+        this camera (one camera at a time), so the cost stays small.
+        """
+        raw = self._newest_raw()
+        if raw is None:
+            return None
+        h, w = raw.shape[:2]
+        if w > _ZOOM_MAX_WIDTH:
+            raw = cv2.resize(
+                raw, (_ZOOM_MAX_WIDTH, max(1, round(h * _ZOOM_MAX_WIDTH / w))),
+                interpolation=cv2.INTER_AREA,
+            )
+        return _encode_jpeg(raw, _FRAME_JPEG_QUALITY)
 
     def recent_frames(self) -> tuple[Sequence[np.ndarray], float | None]:
         """The buffered last ~15 s of frames and their real fps."""

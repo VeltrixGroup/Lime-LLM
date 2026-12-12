@@ -3,6 +3,8 @@
 // cameras: binary = 12-byte session id + 4-byte JSON length + JSON + JPEG.
 // The page tells the server which camera it shows large ({focus: id}): that
 // one comes at full rate, the small tiles at a couple of frames a second.
+// While the viewer zooms into it ({hires: true}) it comes at the camera's own
+// resolution instead of the 960 px live picture.
 import { onUnmounted, reactive, ref } from "vue";
 import { api } from "../api";
 
@@ -18,9 +20,16 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
   let closed = false;
   let retry = null;
   let focus = null; // session id of the camera shown large (null: tiles only)
+  let hires = false; // zoomed in on it: send it at full resolution
 
   function sendFocus() {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ focus }));
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ focus, hires }));
+  }
+
+  function setHires(on) {
+    if (Boolean(on) === hires) return;
+    hires = Boolean(on);
+    sendFocus();
   }
 
   function setFocus(id) {
@@ -132,5 +141,5 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
     for (const f of Object.values(frames)) URL.revokeObjectURL(f.url);
   });
 
-  return { sessions, frames, feed, state, init, start, loadSessions, setFocus };
+  return { sessions, frames, feed, state, init, start, loadSessions, setFocus, setHires };
 }

@@ -868,9 +868,10 @@ def create_app(
         # ?mode=meta: raw frames + overlay metadata (the cabinet draws boxes
         # itself), plus the live event feed as text messages.
         meta_mode = ws.query_params.get("mode") == "meta"
-        # What the viewer told us it shows large. Until it says anything (an
-        # older page), every camera is sent at full rate, as before.
-        focus: dict = {"known": False, "id": None}
+        # What the viewer told us it shows large, and whether it is zoomed in
+        # on it ("hires": send that camera at full resolution). Until it says
+        # anything (an older page), every camera is sent at full rate, as before.
+        focus: dict = {"known": False, "id": None, "hires": False}
         counted: set = set()
         # Which frames this viewer needs: raw + metadata, or the annotated JPEG.
         viewer_attr = "meta_viewers" if meta_mode else "jpeg_viewers"
@@ -882,7 +883,8 @@ def create_app(
         async def _watch_disconnect() -> None:
             # Reading is the only way to observe a client close while no frames
             # are flowing (an idle/down grid). The only message that means
-            # anything is {"focus": <session id or null>}; the rest is ignored.
+            # anything is {"focus": <session id or null>, "hires": <bool>}; the
+            # rest is ignored.
             try:
                 while True:
                     message = await ws.receive()
@@ -899,6 +901,7 @@ def create_app(
                         value = data["focus"]
                         focus["known"] = True
                         focus["id"] = value if isinstance(value, str) else None
+                        focus["hires"] = data.get("hires") is True
             except Exception:  # noqa: BLE001
                 return
 
@@ -950,6 +953,12 @@ def create_app(
                                 continue
                             jpeg, meta, seq = res
                             last_sent[session.id] = seq
+                            # Zoomed in: the camera's own resolution instead
+                            # of the 960 px live picture (the boxes come from
+                            # the analysed frame, a moment older - unnoticeable).
+                            full_jpeg = getattr(session, "full_jpeg", None)
+                            if focus["hires"] and session.id == focus["id"] and full_jpeg:
+                                jpeg = await asyncio.to_thread(full_jpeg) or jpeg
                         sent_at[session.id] = now
                         blob = json.dumps(meta).encode("utf-8")
                         await ws.send_bytes(

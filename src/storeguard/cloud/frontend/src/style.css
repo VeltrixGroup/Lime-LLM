@@ -209,7 +209,10 @@ input[type="checkbox"].big { width: 22px; height: 22px; }
 
 /* ---------- video ---------- */
 .video {
-  position: relative; border-radius: var(--r-xl); overflow: hidden; border: 1px solid #263022; background: var(--bg-video);
+  /* clip, not just hidden: a zoomed-in picture is wider than the player, and an
+     overflow:hidden box can still be scrolled (focus, scrollIntoView), which
+     shifted the picture, the top bar and the zoom buttons. */
+  position: relative; border-radius: var(--r-xl); overflow: hidden; overflow: clip; border: 1px solid #263022; background: var(--bg-video);
   background-image: linear-gradient(#161c13 1px, transparent 1px), linear-gradient(90deg, #161c13 1px, transparent 1px); background-size: 40px 40px;
 }
 .video img.frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
@@ -226,6 +229,19 @@ input[type="checkbox"].big { width: 22px; height: 22px; }
   position: absolute; top: -26px; left: -2px; padding: 3px 8px; border-radius: 4px; color: var(--bg);
   font-family: var(--mono); font-size: 11px; font-weight: 500; white-space: nowrap;
 }
+/* Zoom in the big player (CamerasPage): the picture and its boxes scale together. */
+.video .zoomer { position: absolute; inset: 0; transform-origin: center; will-change: transform; }
+.video .zoom-ctl {
+  position: absolute; right: 16px; bottom: 16px; display: flex; gap: 2px; padding: 4px;
+  border-radius: 10px; background: #0b0e0acc; user-select: none;
+}
+.video .zoom-ctl button {
+  min-width: 34px; height: 34px; padding: 0 8px; border: none; border-radius: 7px; background: transparent;
+  color: #d5dbd0; font-size: 20px; font-weight: 700; line-height: 1; cursor: pointer;
+}
+.video .zoom-ctl button.lvl { min-width: 52px; font-family: var(--mono); font-size: 13px; font-weight: 500; }
+.video .zoom-ctl button:hover:not(:disabled) { background: #ffffff1f; }
+.video .zoom-ctl button:disabled { opacity: 0.4; cursor: default; }
 .video .bar-top { position: absolute; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; padding: 14px 16px; font-family: var(--mono); font-size: 12px; color: #d5dbd0; background: linear-gradient(#0b0e0acc, transparent); }
 .live-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--alert-soft); color: var(--alert); font-size: 12px; font-family: var(--mono); font-weight: 500; }
 .blink { animation: blink 1s steps(2, start) infinite; }
