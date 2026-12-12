@@ -112,6 +112,23 @@ def failed_before(weights: str, device: str, imgsz: int) -> str | None:
     return str(data.get("error") or "unknown error")
 
 
+def precision() -> str | None:
+    """Engine precision: FP16 on TensorRT 10, FP32 on TensorRT 11 and newer.
+
+    TensorRT 11 dropped the FP16 builder switch; Ultralytics then bakes FP16
+    into the ONNX graph with NVIDIA ModelOpt, a large extra package it tries
+    to pip-install in the middle of the build (pulling onnxruntime-gpu over
+    the onnxruntime StoreGuard uses). An FP32 engine needs none of that and
+    still removes what makes PyTorch slow here — hundreds of small GPU calls
+    per picture — while the GPU itself has plenty of room.
+    """
+    try:
+        major = int(_trt_version().split(".")[0])
+    except ValueError:
+        major = 0
+    return None if major >= 11 else "fp16"
+
+
 def _export(weights: str, device: str, imgsz: int, dest: Path) -> Path:
     """Run the Ultralytics export and move the result to ``dest``."""
     from ultralytics import YOLO
@@ -119,8 +136,13 @@ def _export(weights: str, device: str, imgsz: int, dest: Path) -> Path:
     model = YOLO(weights)
     out = Path(
         model.export(
-            format="engine", imgsz=imgsz, quantize="fp16", dynamic=True,
-            batch=MAX_BATCH, device=0, workspace=4, verbose=False,
+            format="engine", imgsz=imgsz, quantize=precision(), dynamic=True,
+            batch=MAX_BATCH, device=0,
+            # No workspace number: Ultralytics also multiplies the largest
+            # picture the engine must accept by it — workspace=4 asked for
+            # 16 pictures of 2560x2560 when the real input is 640, which made
+            # the build take minutes, gigabytes of RAM, and fail.
+            workspace=None, verbose=False,
         )
     )
     dest.parent.mkdir(parents=True, exist_ok=True)

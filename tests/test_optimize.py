@@ -149,3 +149,37 @@ def test_a_tensorrt_update_gets_another_try(monkeypatch, tmp_path) -> None:
     assert opt.failed_before("yolo26m.pt", "cuda", 640) is not None
     monkeypatch.setattr(opt, "_trt_version", lambda: "10.8")
     assert opt.failed_before("yolo26m.pt", "cuda", 640) is None
+
+
+def test_engine_precision_follows_the_tensorrt_version(monkeypatch) -> None:
+    """TensorRT 11 can only do FP16 through ModelOpt (an install mid-build): use FP32."""
+    monkeypatch.setattr(opt, "_trt_version", lambda: "10.16.1.11")
+    assert opt.precision() == "fp16"
+    monkeypatch.setattr(opt, "_trt_version", lambda: "11.4.0.106")
+    assert opt.precision() is None
+    monkeypatch.setattr(opt, "_trt_version", lambda: "")
+    assert opt.precision() == "fp16"
+
+
+def test_export_asks_for_a_640_engine_without_modelopt(monkeypatch, tmp_path) -> None:
+    calls = {}
+
+    class _Model:
+        def __init__(self, weights):
+            pass
+
+        def export(self, **kw):
+            calls.update(kw)
+            out = tmp_path / "yolo26m.engine"
+            out.write_bytes(b"e")
+            return str(out)
+
+    import ultralytics
+
+    monkeypatch.setattr(ultralytics, "YOLO", _Model)
+    monkeypatch.setattr(opt, "_trt_version", lambda: "11.4.0.106")
+    dest = opt._export("yolo26m.pt", "cuda", 640, tmp_path / "out" / "x.engine")
+    assert dest.read_bytes() == b"e"
+    assert calls["quantize"] is None  # FP32: no ModelOpt download during the build
+    assert calls["workspace"] is None  # not a 4x larger (2560 px) input size
+    assert calls["imgsz"] == 640 and calls["batch"] == opt.MAX_BATCH and calls["dynamic"] is True
