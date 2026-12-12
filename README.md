@@ -388,24 +388,33 @@ step also runs `uv sync` once and writes a random `STOREGUARD_SECRET_KEY` to
 Windows Firewall (`New-NetFirewallRule -DisplayName "StoreGuard" -Direction Inbound -LocalPort 8000 -Protocol TCP -Action Allow`,
 as administrator).
 
-**Start when the PC is switched on, without anyone signing in:** Docker
-Desktop only runs inside a signed-in Windows session, so let this PC sign in
-automatically:
+**Keep the PC always on, and start everything after a restart with nobody
+touching it:** double-click **`setup-store-pc.bat`** in the project folder
+(it asks for administrator rights; or run `.\make.ps1 store-pc-setup`). It
+asks for this Windows user's password once, then:
 
-1. Download **Autologon** from Microsoft Sysinternals
-   (<https://learn.microsoft.com/sysinternals/downloads/autologon>), run it,
-   enter this Windows user's password and press **Enable**. The password is
-   stored encrypted (better than the `netplwiz` checkbox).
-2. Lock the screen after sign-in so nobody can use the PC:
-   **Settings → Accounts → Sign-in options**, or press `Win + L` once; the
-   app keeps running while locked.
-3. Stop the PC from sleeping: **Settings → System → Power → Screen and
-   sleep → Never** (sleep would pause the cameras).
-4. In the BIOS / UEFI, set **"Restore on AC power loss" → Power On**, so the
-   PC turns itself back on after a power cut.
+| | What it does |
+|---|---|
+| Automatic sign-in | Windows signs this user in after a restart (Docker Desktop only runs in a signed-in session). The password is checked, then kept encrypted by Windows, as Sysinternals Autologon does, and set not to expire. The screen locks right after; the cameras and the panel keep running behind the lock. If you change the Windows password, run the setup again. |
+| Never sleeps | No sleep or hibernation; fast startup off, so a restart is a real restart. |
+| Windows Update | Restarts for updates only between 23:00 and 06:00, and everything comes back by itself in 2-3 minutes. Updates themselves still install. |
+| Power plan "StoreGuard 24/7" | A copy of Ultimate Performance: CPU at full speed, no PCIe power saving (GPU), no USB power saving, disks never stop. |
+| StoreGuard priority | The background task runs at normal priority. Task Scheduler's default is "below normal", which Docker and the app inherited. |
+| Crash windows | A crashed program closes at once instead of waiting on "has stopped working", so StoreGuard's automatic restart kicks in. |
+| StoreGuard task | Installed (`autostart-install`) if it isn't yet. |
+| TeamViewer | Its service set to start with Windows, so remote access survives a restart (also tick TeamViewer → Options → General → "Start TeamViewer with Windows"). |
 
-Reboot to check: after sign-in, http://127.0.0.1:8000 should open within
-1-2 minutes.
+It prints a table of what worked, offers a test restart, and is safe to run
+again. `setup-store-pc.bat nolock` does the same without locking the
+screen; `setup-store-pc.bat undo` (or `.\make.ps1 store-pc-undo`) turns it
+all back off. Antivirus and Windows updates themselves are left alone.
+
+One thing it can't do from Windows: in the BIOS / UEFI (Del or F2 at
+start-up) set **"Restore on AC Power Loss" → Power On**, so the PC turns
+itself back on after a power cut.
+
+Reboot to check: within 2-3 minutes the PC is signed in and locked, and
+http://127.0.0.1:8000 opens.
 
 ### 4.7 Autostart on Linux (systemd)
 

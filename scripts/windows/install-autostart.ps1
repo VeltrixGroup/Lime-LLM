@@ -9,8 +9,8 @@
   session secret if missing) and starts the task right away.
 
   Docker Desktop runs inside a signed-in Windows session, so for "turn the
-  PC on and everything starts" also enable automatic sign-in for this user
-  (README, section 4.6).
+  PC on and everything starts" also run setup-store-pc.bat (automatic
+  sign-in, no sleep; README, section 4.6).
 
 .EXAMPLE
   .\make.ps1 autostart-install
@@ -56,8 +56,10 @@ if (-not $hasSecret) {
 $taskArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Service`" -BindHost $BindHost -Port $Port -Device $Device"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $taskArgs -WorkingDirectory $Root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+# Priority 4 = normal. Task Scheduler's default (7) is "below normal", which
+# Docker Desktop and the app inherit: any other program won the CPU over them.
 $settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
