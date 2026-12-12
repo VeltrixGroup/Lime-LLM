@@ -55,6 +55,8 @@ function Show-Help {
     Write-Host "  .\make.ps1 load                      how hard the PC is working for the cameras, and what limits it"
     Write-Host "  .\make.ps1 autostart-install         run everything in the background and start it at every sign-in"
     Write-Host "  .\make.ps1 autostart-remove          remove that autostart"
+    Write-Host "  .\make.ps1 store-pc-setup            keep this PC always on, sign in + start everything after a restart, tune it (= setup-store-pc.bat)"
+    Write-Host "  .\make.ps1 store-pc-undo             turn that back off"
     Write-Host "  .\make.ps1 bg-start / bg-stop        start / stop the background app"
     Write-Host "  .\make.ps1 bg-status / bg-logs       is it running? / follow its log"
     Write-Host "  .\make.ps1 db-up                     start Postgres in Docker (data kept in a volume)"
@@ -227,6 +229,8 @@ switch ($Target) {
     "load" { uv run storeguard load --data $Data }
     "autostart-install" { & "$PSScriptRoot\scripts\windows\install-autostart.ps1" -BindHost $BindHost -Port $CloudPort -Device $Device }
     "autostart-remove" { & "$PSScriptRoot\scripts\windows\uninstall-autostart.ps1" }
+    "store-pc-setup" { & "$PSScriptRoot\setup-store-pc.bat" }
+    "store-pc-undo" { & "$PSScriptRoot\setup-store-pc.bat" undo }
     "bg-start" {
         Remove-Item "$PSScriptRoot\logs\STOP" -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName StoreGuard
