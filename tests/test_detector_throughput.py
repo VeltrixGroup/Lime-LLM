@@ -38,7 +38,7 @@ def test_boxes_come_back_in_the_full_frame(monkeypatch) -> None:
             return np.array([[64, 36, 128, 72, 0.9, 0]], np.float32)
 
     eng = object.__new__(_DetectionEngine)
-    eng.imgsz, eng._batcher = 640, _Batcher()
+    eng.imgsz, eng._batcher, eng._worker = 640, _Batcher(), None
     out = eng.detect(np.zeros((1440, 2560, 3), np.uint8), (0,), 0.5)
     assert seen == [(360, 640, 3)]
     assert out[0, :4].tolist() == [256, 144, 512, 288] and out[0, 4] == pytest.approx(0.9)
@@ -137,3 +137,89 @@ def test_runs_here_when_the_process_cannot_start(monkeypatch, tiny_weights) -> N
     eng = _DetectionEngine(tiny_weights, "cpu", 320, own_process=True)
     assert not eng.own_process and eng.model is not None
     assert eng.detect(np.zeros((360, 640, 3), np.uint8), (0,), 0.5).shape[1] == 6
+
+
+def test_many_cameras_at_once_through_the_pipeline(tiny_weights) -> None:
+    """The helper batches what arrives: every camera still gets its own
+    answer, and every shared-memory slot comes back afterwards."""
+    rng = np.random.default_rng(2)
+    frames = [rng.integers(0, 255, (360, 640, 3), dtype=np.uint8) for _ in range(12)]
+    here = _DetectionEngine(tiny_weights, "cpu", 320)
+    expected = [here.detect(f, (0,), 0.0001) for f in frames]
+    own = _DetectionEngine(tiny_weights, "cpu", 320, own_process=True)
+    worker = own._worker
+    try:
+        errors: list[str] = []
+
+        def camera(i: int) -> None:
+            for _ in range(6):
+                got = own.detect(frames[i], (0,), 0.0001)
+                if not np.allclose(got, expected[i], atol=0.5):
+                    errors.append(f"camera {i} got another camera's boxes")
+
+        threads = [threading.Thread(target=camera, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+        assert not errors
+        c = own.counters()
+        assert c["frames"] == 72 and c["batches"] < 72  # they shared batches
+        assert c["busy_sec"] > 0 and c["model_sec"] > 0
+        free = []
+        while True:
+            try:
+                free.append(worker._free.get_nowait())
+            except Exception:  # noqa: BLE001
+                break
+        assert sorted(free) == list(range(detector._WORKER_SLOTS))
+        for slot in free:
+            worker._free.put(slot)
+
+        # No free slot left (more cameras than slots): the frame goes as is.
+        taken = []
+        while True:
+            try:
+                taken.append(worker._free.get_nowait())
+            except Exception:  # noqa: BLE001
+                break
+        assert np.allclose(own.detect(frames[0], (0,), 0.0001), expected[0], atol=0.5)
+        for slot in taken:
+            worker._free.put(slot)
+    finally:
+        if own._worker is not None:
+            own._worker.close()
+
+
+def test_helper_dies_while_cameras_wait(tiny_weights) -> None:
+    """Killed in the middle of the work: no camera hangs or errors, and the
+    helper is started again once (not once per camera)."""
+    rng = np.random.default_rng(3)
+    frames = [rng.integers(0, 255, (360, 640, 3), dtype=np.uint8) for _ in range(8)]
+    own = _DetectionEngine(tiny_weights, "cpu", 320, own_process=True)
+    first = own._worker
+    errors: list[BaseException] = []
+    stop = time.monotonic() + 4.0
+
+    def camera(i: int) -> None:
+        try:
+            while time.monotonic() < stop:
+                assert own.detect(frames[i], (0,), 0.0001).shape[1] == 6
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=camera, args=(i,)) for i in range(8)]
+    try:
+        for t in threads:
+            t.start()
+        time.sleep(1.0)
+        first._proc.kill()
+        for t in threads:
+            t.join(timeout=120)
+        assert not errors, errors[:1]
+        assert own._worker is not None and own._worker is not first
+        assert not first._proc.is_alive()
+        assert own.counters()["frames"] > 0  # the first helper's totals are kept
+    finally:
+        if own._worker is not None:
+            own._worker.close()

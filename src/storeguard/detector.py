@@ -22,6 +22,7 @@ Layout:
 from __future__ import annotations
 
 import concurrent.futures
+import itertools
 import multiprocessing
 import queue
 import threading
@@ -63,6 +64,10 @@ _MAX_REST_SEC = 0.05
 _WORKER_START_SEC = 180.0
 #: A batch that takes longer than this means the model's process hangs.
 _WORKER_BATCH_SEC = 60.0
+#: Frames that can wait in shared memory for the model's process at once
+#: (one per camera, plus its phone check); beyond that a frame goes over the
+#: pipe instead.
+_WORKER_SLOTS = 2 * _MAX_BATCH
 
 
 class _MicroBatcher:
@@ -164,9 +169,12 @@ class _DetectionEngine:
         # Half precision only helps (and is only supported) on CUDA.
         self.half = device.startswith("cuda")
         self.runtime = "pytorch"
-        #: Seconds the model itself took on the last batch / on all of them.
+        #: Seconds the model itself took on the last batch run here / all of them.
         self.last_model_sec = 0.0
-        self.model_sec = 0.0
+        self._model_sec_here = 0.0
+        #: Totals of helper processes that were replaced (see :meth:`counters`).
+        self._carry = dict.fromkeys(("busy_sec", "rest_sec", "model_sec", "batches", "frames"), 0.0)
+        self._restart_lock = threading.Lock()
         self.model: YOLO | None = None
         self._worker: _ModelProcess | None = None
         if own_process:
@@ -183,6 +191,23 @@ class _DetectionEngine:
     @property
     def own_process(self) -> bool:
         return self._worker is not None
+
+    @property
+    def model_sec(self) -> float:
+        """Seconds the model itself has run so far."""
+        return self.counters()["model_sec"]
+
+    def counters(self) -> dict[str, float]:
+        """Running totals for the load report (see :func:`engine_stats`)."""
+        b = self._batcher
+        out = {
+            "busy_sec": b.busy_sec, "rest_sec": b.rest_sec, "model_sec": self._model_sec_here,
+            "batches": b.batches, "frames": b.items,
+        }
+        worker = self._worker
+        for key in out:
+            out[key] += self._carry[key] + (getattr(worker, key) if worker is not None else 0)
+        return out
 
     def _load_here(self) -> None:
         self.model = YOLO(self.weights)
@@ -229,7 +254,10 @@ class _DetectionEngine:
     def detect(self, frame: np.ndarray, classes: tuple[int, ...], conf: float) -> np.ndarray:
         """Return an ``(N, 6)`` array ``[x1, y1, x2, y2, score, cls]`` in pixels."""
         small, sx, sy = _fit(frame, self.imgsz)
-        dets = self._batcher.submit((small, classes, conf))
+        if self._worker is not None:
+            dets = self._detect_in_worker(small, classes, conf)
+        else:
+            dets = self._batcher.submit((small, classes, conf))
         if small is not frame and len(dets):
             dets = dets.copy()
             dets[:, [0, 2]] *= sx
@@ -249,33 +277,38 @@ class _DetectionEngine:
         )
 
     def _run(self, items: list[tuple[np.ndarray, tuple[int, ...], float]]) -> list[np.ndarray]:
-        if self._worker is not None:
-            return self._run_in_worker(items)
+        """One batch on the model in this process (the batcher's worker thread)."""
         out, model_sec = self._run_here(items)
-        self._count_model_time(model_sec)
+        self.last_model_sec = sec = model_sec
+        self._model_sec_here += sec
         return out
 
-    def _count_model_time(self, sec: float) -> None:
-        self.last_model_sec = sec
-        self.model_sec += sec
-
-    def _run_in_worker(self, items) -> list[np.ndarray]:
+    def _detect_in_worker(self, frame: np.ndarray, classes: tuple[int, ...], conf: float) -> np.ndarray:
         worker = self._worker
         assert worker is not None
         try:
-            out, self.runtime, model_sec = worker.run(items)
+            dets = worker.submit(frame, classes, conf)
         except _WorkerGone as exc:
-            # Start it again (or carry on here) and retry this batch once, so
-            # the cameras in it don't show an error for a passing problem.
-            _console.print(f"[red]Detector process stopped ({exc}); starting it again.[/red]")
-            worker.close()
-            self._worker = _ModelProcess.start(self.weights, self.device, self.imgsz, self.optimize)
-            if self._worker is None:
-                self._load_here()
-                return self._run(items)
-            out, self.runtime, model_sec = self._worker.run(items)
-        self._count_model_time(model_sec)
-        return out
+            # Start it again (or carry on here) and retry this frame once, so
+            # the camera doesn't show an error for a passing problem. The
+            # first camera to notice restarts it; the others wait for that.
+            with self._restart_lock:
+                if self._worker is worker:
+                    _console.print(f"[red]Detector process stopped ({exc}); starting it again.[/red]")
+                    worker.close()
+                    for key in self._carry:
+                        self._carry[key] += getattr(worker, key)
+                    self._worker = _ModelProcess.start(
+                        self.weights, self.device, self.imgsz, self.optimize
+                    )
+                    if self._worker is None:
+                        self._load_here()
+            again = self._worker
+            if again is None:
+                return self._batcher.submit((frame, classes, conf))
+            dets = again.submit(frame, classes, conf)
+        self.runtime = self._worker.runtime if self._worker is not None else self.runtime
+        return dets
 
     def _run_here(
         self, items: list[tuple[np.ndarray, tuple[int, ...], float]]
@@ -323,33 +356,61 @@ class _ModelProcess:
     batch waiting its turn: on a store PC the detector was "busy" 79% of the
     time while the GPU worked 31%. In its own process nobody competes.
 
-    Frames go through shared memory (one slot per frame of a batch, each big
-    enough for an ``imgsz``-sized frame), the boxes come back over a pipe.
-    The helper exits when the app does: its end of the pipe closes.
+    The helper also makes the batches: every camera hands its frame straight
+    to it, and when it finishes a batch it takes everything that arrived
+    meanwhile as the next one. Batching in the app instead (one batch out,
+    wait for the answer, gather the next) left the GPU idle for half the
+    time on the store PC while the app took its turn to send.
+
+    A camera thread copies its frame into a free slot of shared memory itself;
+    only the slot number goes over the pipe, the boxes come back over a
+    second one. The helper exits when the app does: its pipe closes.
     """
 
     def __init__(self, weights: str, device: str, imgsz: int, optimize: str) -> None:
         ctx = multiprocessing.get_context("spawn")  # CUDA can't be forked
         self._slot = imgsz * imgsz * 3
-        self._shm = shared_memory.SharedMemory(create=True, size=_MAX_BATCH * self._slot)
-        self._conn, child = ctx.Pipe()
+        self._shm = shared_memory.SharedMemory(create=True, size=_WORKER_SLOTS * self._slot)
+        self._free: queue.SimpleQueue[int] = queue.SimpleQueue()
+        for i in range(_WORKER_SLOTS):
+            self._free.put(i)
+        # Two one-way pipes: frames in, boxes out (no two threads on one end).
+        req_r, self._req = ctx.Pipe(duplex=False)
+        self._rep, rep_w = ctx.Pipe(duplex=False)
         self._proc = ctx.Process(
             target=_model_process_main,
-            args=(child, self._shm.name, self._slot, weights, device, imgsz, optimize),
+            args=(req_r, rep_w, self._shm.name, self._slot, weights, device, imgsz, optimize),
             name=f"storeguard-detector-{weights}",
             daemon=True,
         )
         self.runtime = "pytorch"
+        #: Running totals for the load report. Busy: the helper working on a
+        #: batch (as it measures it), so 100% means it never waits for frames.
+        self.busy_sec = 0.0
+        self.rest_sec = 0.0
+        self.model_sec = 0.0
+        self.batches = 0
+        self.frames = 0
+        self._ids = itertools.count()
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        #: Frames handed over and not answered yet: id -> (sent at, future, slot).
+        self._pending: dict[int, tuple[float, concurrent.futures.Future, int | None]] = {}
+        self._dead: str | None = None
         try:
             self._proc.start()
-            child.close()
-            reply = self._receive(_WORKER_START_SEC, "start")
+            req_r.close()
+            rep_w.close()
+            if not self._rep.poll(_WORKER_START_SEC):
+                raise _WorkerGone(f"no answer in {_WORKER_START_SEC:g} s")
+            reply = self._rep.recv()
             if reply[0] != "ready":
                 raise _WorkerGone(str(reply[1]))
             self.runtime = reply[1]
         except BaseException:
             self.close()
             raise
+        threading.Thread(target=self._receive_loop, name="detector-answers", daemon=True).start()
 
     @classmethod
     def start(cls, weights: str, device: str, imgsz: int, optimize: str) -> _ModelProcess | None:
@@ -365,41 +426,96 @@ class _ModelProcess:
         _console.print(f"[green]Detector runs in its own process ({worker.runtime}).[/green]")
         return worker
 
-    def run(self, items) -> tuple[list[np.ndarray], str, float]:
-        """Boxes for every frame, the runtime in use, and the model's seconds."""
-        if not self._proc.is_alive():
-            raise _WorkerGone(f"exit code {self._proc.exitcode}")
-        msg = []
-        for i, (frame, classes, conf) in enumerate(items):
-            fits = (
-                frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3
-                and frame.nbytes <= self._slot and i < _MAX_BATCH
-            )
-            if fits:
-                np.ndarray(frame.shape, np.uint8, buffer=self._shm.buf, offset=i * self._slot)[...] = frame
-                msg.append((frame.shape, None, tuple(classes), float(conf)))
-            else:  # an odd frame: send it as is
-                msg.append((None, frame, tuple(classes), float(conf)))
+    def submit(self, frame: np.ndarray, classes: tuple[int, ...], conf: float) -> np.ndarray:
+        """Boxes for one frame (called by a camera thread; blocks until done)."""
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        slot = None
+        if frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3 and frame.nbytes <= self._slot:
+            try:
+                slot = self._free.get_nowait()
+            except queue.Empty:
+                slot = None  # more frames waiting than slots: send this one as is
+        if slot is not None:
+            np.ndarray(frame.shape, np.uint8, buffer=self._shm.buf, offset=slot * self._slot)[...] = frame
+            msg = (0, slot, frame.shape, None, tuple(classes), float(conf))
+        else:
+            msg = (0, None, None, frame, tuple(classes), float(conf))
+        with self._lock:
+            if self._dead is not None:
+                if slot is not None:
+                    self._free.put(slot)
+                raise _WorkerGone(self._dead)
+            fid = next(self._ids)
+            self._pending[fid] = (time.monotonic(), fut, slot)
         try:
-            self._conn.send(msg)
+            with self._send_lock:
+                self._req.send((fid, *msg[1:]))
         except (OSError, ValueError) as exc:
-            raise _WorkerGone(str(exc)) from exc
-        reply = self._receive(_WORKER_BATCH_SEC, "batch")
-        if reply[0] == "ok":
-            return reply[1], reply[2], reply[3]
-        raise RuntimeError(reply[1])  # one bad batch: the helper carries on
-
-    def _receive(self, timeout: float, what: str) -> tuple:
+            self._die(f"send: {type(exc).__name__}")
         try:
-            if not self._conn.poll(timeout):
-                raise _WorkerGone(f"no answer to a {what} in {timeout:g} s")
-            return self._conn.recv()
-        except (EOFError, OSError) as exc:
-            raise _WorkerGone(f"{what}: {type(exc).__name__}") from exc
+            return fut.result(timeout=2 * _WORKER_BATCH_SEC)
+        except concurrent.futures.TimeoutError as exc:
+            self._die("no answer")
+            raise _WorkerGone("no answer") from exc
+
+    def _receive_loop(self) -> None:
+        while True:
+            try:
+                if not self._rep.poll(0.5):
+                    with self._lock:
+                        if self._dead is not None:
+                            return
+                        oldest = min((p[0] for p in self._pending.values()), default=None)
+                    if oldest is not None and time.monotonic() - oldest > _WORKER_BATCH_SEC:
+                        self._die(f"no answer to a frame in {_WORKER_BATCH_SEC:g} s")
+                        self._proc.kill()
+                        return
+                    continue
+                reply = self._rep.recv()
+            except (EOFError, OSError) as exc:
+                self._die(f"exit code {self._proc.exitcode}" if not self._proc.is_alive()
+                          else type(exc).__name__)
+                return
+            if reply[0] == "ok":
+                _, answers, self.runtime, model_sec, rest_sec, work_sec = reply
+                self.busy_sec += work_sec
+                self.model_sec += model_sec
+                self.rest_sec += rest_sec
+                self.batches += 1
+                self.frames += len(answers)
+            else:  # one bad batch: the helper carries on
+                answers = [(fid, None) for fid in reply[1]]
+            for fid, boxes in answers:
+                with self._lock:
+                    entry = self._pending.pop(fid, None)
+                if entry is None:
+                    continue
+                _, fut, slot = entry
+                if slot is not None:  # the helper is done with this frame
+                    self._free.put(slot)
+                if boxes is None:
+                    fut.set_exception(RuntimeError(reply[2]))
+                else:
+                    fut.set_result(boxes)
+
+    def _die(self, reason: str) -> None:
+        """Mark the helper gone and fail every frame still waiting for it."""
+        with self._lock:
+            if self._dead is None:
+                self._dead = reason
+            entries = list(self._pending.values())
+            self._pending.clear()
+        for _, fut, slot in entries:
+            if not fut.done():
+                fut.set_exception(_WorkerGone(reason))
+            if slot is not None:
+                self._free.put(slot)
 
     def close(self) -> None:
+        self._die("closed")
         try:
-            self._conn.send(None)
+            with self._send_lock:
+                self._req.send(None)
         except Exception:  # noqa: BLE001
             pass
         if self._proc.pid is not None:
@@ -407,7 +523,8 @@ class _ModelProcess:
             if self._proc.is_alive():
                 self._proc.kill()
                 self._proc.join(timeout=3)
-        self._conn.close()
+        self._req.close()
+        self._rep.close()
         self._shm.close()
         try:
             self._shm.unlink()
@@ -415,9 +532,9 @@ class _ModelProcess:
             pass
 
 
-def _model_process_main(conn, shm_name: str, slot: int, weights: str, device: str,
+def _model_process_main(req, rep, shm_name: str, slot: int, weights: str, device: str,
                         imgsz: int, optimize: str) -> None:
-    """The helper process: load the model, then run every batch it is sent."""
+    """The helper process: load the model, then batch and run what arrives."""
     try:
         try:
             shm = shared_memory.SharedMemory(name=shm_name, track=False)
@@ -427,31 +544,66 @@ def _model_process_main(conn, shm_name: str, slot: int, weights: str, device: st
         if engine.device.startswith("cuda"):  # first batch at full speed
             engine._run_here([(np.zeros((imgsz, imgsz, 3), np.uint8), (0,), 0.5)])
     except BaseException as exc:  # noqa: BLE001
-        conn.send(("failed", f"{type(exc).__name__}: {exc}"))
+        rep.send(("failed", f"{type(exc).__name__}: {exc}"))
         return
-    conn.send(("ready", engine.runtime))
-    while True:
+    rep.send(("ready", engine.runtime))
+
+    inbox: queue.SimpleQueue = queue.SimpleQueue()
+
+    def read() -> None:  # frames arrive while the model runs: the next batch
+        while True:
+            try:
+                msg = req.recv()
+            except (EOFError, OSError, KeyboardInterrupt):
+                msg = None  # the app is gone
+            inbox.put(msg)
+            if msg is None:
+                return
+
+    threading.Thread(target=read, name="frames-in", daemon=True).start()
+    done = False
+    while not done:
         try:
-            msg = conn.recv()
-        except (EOFError, OSError, KeyboardInterrupt):
-            break  # the app is gone
-        if msg is None:
+            batch = [inbox.get()]
+        except KeyboardInterrupt:
             break
+        if batch[0] is None:
+            break
+        while len(batch) < _MAX_BATCH:
+            try:
+                msg = inbox.get_nowait()
+            except queue.Empty:
+                break
+            if msg is None:
+                done = True
+                break
+            batch.append(msg)
+        started = time.monotonic()
+        ids = [m[0] for m in batch]
         items = []
-        for i, (shape, frame, classes, conf) in enumerate(msg):
+        for _, slot_no, shape, frame, classes, conf in batch:
             if frame is None:
-                frame = np.ndarray(shape, np.uint8, buffer=shm.buf, offset=i * slot)
+                frame = np.ndarray(shape, np.uint8, buffer=shm.buf, offset=slot_no * slot)
             items.append((frame, classes, conf))
+        rest = 0.0
         try:
             out, model_sec = engine._run_here(items)
-            reply: tuple = ("ok", out, engine.runtime, model_sec)
+            # Rest after a shared batch for a share of the model's own time,
+            # so the GPU still has room for the screen and the panel.
+            if len(items) > 1:
+                rest = min(_MAX_REST_SEC, model_sec * _REST_SHARE)
+            reply: tuple = (
+                "ok", list(zip(ids, out)), engine.runtime, model_sec, rest, time.monotonic() - started,
+            )
         except Exception as exc:  # noqa: BLE001
-            reply = ("error", f"{type(exc).__name__}: {exc}")
-        del items, msg
+            reply = ("error", ids, f"{type(exc).__name__}: {exc}")
+        del items, batch
         try:
-            conn.send(reply)
+            rep.send(reply)
         except (OSError, ValueError):
             break
+        if rest > 0:
+            time.sleep(rest)
 
 
 _ENGINES: dict[tuple[str, str, int, str], _DetectionEngine] = {}
@@ -494,11 +646,7 @@ def engine_stats() -> list[dict[str, Any]]:
             "device": engine.device,
             "runtime": engine.runtime,
             "own_process": engine.own_process,
-            "busy_sec": engine._batcher.busy_sec,
-            "model_sec": engine.model_sec,
-            "rest_sec": engine._batcher.rest_sec,
-            "batches": engine._batcher.batches,
-            "frames": engine._batcher.items,
+            **engine.counters(),
         }
         for engine in engines
     ]
