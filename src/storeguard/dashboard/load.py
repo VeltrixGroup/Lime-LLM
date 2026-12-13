@@ -48,9 +48,33 @@ def _pc_and_process() -> tuple[dict[str, Any], float | None]:
         mem = psutil.virtual_memory()
         pc["ram_total_gb"] = round(mem.total / _GB, 1)
         pc["ram_used_gb"] = round((mem.total - mem.available) / _GB, 1)
-        return pc, round(psutil.Process().memory_info().rss / _GB, 2)
+        me = psutil.Process()
+        rss = me.memory_info().rss
+        for child in me.children():  # the detector's own process
+            try:
+                rss += child.memory_info().rss
+            except Exception:  # noqa: BLE001 — it just exited
+                pass
+        return pc, round(rss / _GB, 2)
     except Exception:  # noqa: BLE001
         return pc, None
+
+
+def _helper_cpu_sec() -> float:
+    """CPU seconds used so far by this program's helper processes (the detector's)."""
+    try:
+        import psutil
+
+        total = 0.0
+        for child in psutil.Process().children():
+            try:
+                t = child.cpu_times()
+                total += t.user + t.system
+            except Exception:  # noqa: BLE001
+                pass
+        return total
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 def gpu_reading() -> dict[str, Any] | None:
@@ -89,6 +113,7 @@ class LoadMonitor:
     def __init__(self) -> None:
         self._at: float | None = None
         self._cpu = 0.0
+        self._helper_cpu = 0.0
         self._detectors: dict[tuple[str, str], dict[str, Any]] = {}
         self._cameras: dict[str, tuple[int, int]] = {}
 
@@ -96,11 +121,14 @@ class LoadMonitor:
         """One reading. ``sessions``: the running ``DetectionSession`` objects."""
         now = time.monotonic()
         cpu = time.process_time()
+        helper_cpu = _helper_cpu_sec()
         window = now - self._at if self._at is not None else 0.0
         pc, ram_gb = _pc_and_process()
         process: dict[str, Any] = {}
         if window > 0:
-            process["cpu_cores_used"] = round((cpu - self._cpu) / window, 2)
+            # a restarted helper starts again from 0: never count that as negative
+            helper = max(0.0, helper_cpu - self._helper_cpu)
+            process["cpu_cores_used"] = round((cpu - self._cpu + helper) / window, 2)
         if ram_gb is not None:
             process["ram_gb"] = ram_gb
 
@@ -110,6 +138,7 @@ class LoadMonitor:
             prev = self._detectors.get(key)
             row: dict[str, Any] = {
                 "model": Path(cur["model"]).name, "device": cur["device"], "runtime": cur["runtime"],
+                "own_process": bool(cur.get("own_process")),
             }
             if prev is not None and window > 0:
                 batches = cur["batches"] - prev["batches"]
@@ -117,11 +146,15 @@ class LoadMonitor:
                 row.update(
                     busy_percent=round(100 * (cur["busy_sec"] - prev["busy_sec"]) / window),
                     rest_percent=round(100 * (cur["rest_sec"] - prev["rest_sec"]) / window),
+                    model_percent=round(
+                        100 * (cur.get("model_sec", 0.0) - prev.get("model_sec", 0.0)) / window
+                    ),
                     frames_per_sec=round(frames / window, 1),
                     frames_per_batch=round(frames / batches, 1) if batches else 0.0,
                 )
             detectors.append(row)
         self._at, self._cpu, self._detectors = now, cpu, totals
+        self._helper_cpu = helper_cpu
 
         cameras = []
         counts: dict[str, tuple[int, int]] = {}
@@ -186,12 +219,33 @@ def notes(report: dict[str, Any]) -> list[str]:
     busy = [d for d in report.get("detectors") or [] if "busy_percent" in d]
     saturated = [d for d in busy if d["busy_percent"] + d["rest_percent"] >= 90]
     if saturated:
-        slowest = min((c["handled_fps"] for c in cameras if c.get("running")), default=0.0)
-        out.append(
+        d = saturated[0]
+        # Typical camera, not the slowest: one that is reconnecting shows 0.
+        seen = sorted(c["handled_fps"] for c in cameras if c.get("running") and c.get("handled_fps"))
+        typical = seen[len(seen) // 2] if seen else 0.0
+        note = (
             "The detector is at its limit: it works all the time, so each camera is looked at "
-            f"about {slowest:g} times a second. Fewer cameras, a lower detector.max_fps, or a "
-            "faster detector (.\\make.ps1 optimize builds TensorRT) would help."
+            f"about {typical:g} times a second."
         )
+        gpu = report.get("gpu") or {}
+        if d.get("device", "").startswith("cuda") and gpu and gpu.get("util_percent", 100) < 60:
+            if not d.get("own_process"):
+                note += (
+                    f" The graphics card is only {gpu['util_percent']:g}% busy: the detector waits "
+                    "for the rest of the program, not for the card. detector.own_process: auto "
+                    "(the default) runs it in a process of its own."
+                )
+            else:
+                note += (
+                    f" The graphics card is only {gpu['util_percent']:g}% busy: the time goes to "
+                    "preparing frames, not to the card. A lower detector.max_fps or fewer cameras "
+                    "would help."
+                )
+        elif d.get("runtime") != "tensorrt" and d.get("device", "").startswith("cuda"):
+            note += " A faster detector (.\\make.ps1 optimize builds TensorRT) would help."
+        else:
+            note += " Fewer cameras or a lower detector.max_fps would help."
+        out.append(note)
 
     cpu = pc.get("cpu_percent")
     if cpu is not None and cpu >= 85:

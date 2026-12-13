@@ -6,6 +6,7 @@ detector:
   device: auto
   max_fps: 12          # live cameras: analyse ~12 frames/s (lower = lighter on the PC; 0 = every frame)
   skip_idle: true      # empty, motionless cameras go through the detector ~once a second
+  own_process: auto    # NVIDIA GPU: the model runs in its own process (keeps the GPU fed with many cameras)
 action:
   weights: models/action.pt
   clip_len: 16

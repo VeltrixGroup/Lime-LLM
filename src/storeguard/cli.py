@@ -204,10 +204,12 @@ def _print_load(report: dict) -> None:
             f"memory {gpu['mem_used_gb']:g} of {gpu['mem_total_gb']:g} GB used"
         )
     for d in report.get("detectors") or []:
-        line = f"Detector    {d['model']} on {d['device']} ({d['runtime']})"
+        where = ", own process" if d.get("own_process") else ""
+        line = f"Detector    {d['model']} on {d['device']} ({d['runtime']}{where})"
         if "busy_percent" in d:
+            model = f" (the model itself {d['model_percent']}%)" if "model_percent" in d else ""
             line += (
-                f" · busy {d['busy_percent']}% of the time, resting {d['rest_percent']}% · "
+                f" · busy {d['busy_percent']}% of the time{model}, resting {d['rest_percent']}% · "
                 f"{d['frames_per_sec']:g} frames/s in batches of {d['frames_per_batch']:g}"
             )
         console.print(line)

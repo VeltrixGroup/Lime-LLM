@@ -128,3 +128,47 @@ def test_running_server_keeps_the_report_fresh(monkeypatch, tmp_path) -> None:
         on_disk = load.read_report(tmp_path / "data")
         assert on_disk is not None and on_disk["notes"] == ["No cameras are running."]
         assert client.get("/api/load").json()["cameras"] == []
+
+
+def test_detector_at_its_limit_names_the_typical_camera_and_the_gpu() -> None:
+    """Store PC, 13.12: "looked at about 0 times a second" (one camera was
+    reconnecting) while 14 others were looked at ~6.8 times; GPU 31% busy."""
+    cams = [{"name": f".{i}", "handled_fps": 6.8, "running": True, "error": None} for i in range(14)]
+    cams.append({"name": ".149", "handled_fps": 0.0, "running": True, "error": None})
+    det = {"model": "yolo26m.pt", "device": "cuda", "runtime": "tensorrt", "busy_percent": 79, "rest_percent": 19}
+    gpu = {"name": "RTX 5070 Ti", "util_percent": 31.0, "mem_used_gb": 7.6, "mem_total_gb": 15.9}
+
+    [note] = [n for n in load.notes(_report(cameras=cams, detectors=[det], gpu=gpu)) if "detector" in n]
+    assert "about 6.8 times a second" in note
+    assert "only 31% busy" in note and "own_process" in note and "optimize" not in note
+
+    [note] = [n for n in load.notes(_report(cameras=cams, detectors=[dict(det, own_process=True)], gpu=gpu))
+              if "detector" in n]
+    assert "preparing frames" in note
+
+    pytorch = dict(det, runtime="pytorch")
+    [note] = [n for n in load.notes(_report(cameras=cams, detectors=[pytorch], gpu=None)) if "detector" in n]
+    assert "optimize builds TensorRT" in note
+
+
+def test_sample_counts_the_models_own_time_and_its_process(monkeypatch) -> None:
+    clock = SimpleNamespace(mono=100.0, cpu=5.0, helper=2.0)
+    monkeypatch.setattr(load, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, process_time=lambda: clock.cpu, time=lambda: 1_700_000_000.0,
+    ))
+    monkeypatch.setattr(load, "gpu_reading", lambda: None)
+    monkeypatch.setattr(load, "_helper_cpu_sec", lambda: clock.helper)
+    totals = _totals(1.0, 0.2, 10, 80)
+    totals[0].update(own_process=True, model_sec=0.5)
+    monkeypatch.setattr(load, "_detector_totals", lambda: totals)
+
+    monitor = load.LoadMonitor()
+    monitor.sample([_session()])
+    clock.mono += 10.0
+    clock.cpu += 20.0
+    clock.helper += 12.0  # the detector's process: 1.2 cores
+    totals[0].update(busy_sec=9.0, model_sec=6.5)
+    report = monitor.sample([_session()])
+    assert report["process"]["cpu_cores_used"] == 3.2
+    det = report["detectors"][0]
+    assert det["own_process"] is True and det["model_percent"] == 60

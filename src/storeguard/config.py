@@ -63,6 +63,10 @@ class DetectorCfg(BaseModel):
     #: the background) and use a TensorRT FP16 engine. ``"off"``: always the
     #: PyTorch model. See :mod:`storeguard.optimize`.
     optimize: str = "auto"
+    #: ``"auto"``: on an NVIDIA GPU the model runs in a helper process of its
+    #: own, so it never waits for the camera threads' Python code (the GPU
+    #: sat at 31% with 15 cameras otherwise). ``"on"`` / ``"off"`` force it.
+    own_process: str = "auto"
     #: Appearance model used to give one person the same id on every camera.
     #: Any ultralytics ReID asset (``yolo26{n,s,m,l,x}-reid.onnx``) or a
     #: path; empty string disables deep ReID (a colour-histogram fallback
