@@ -75,6 +75,96 @@ function fullscreen() {
   viewer.value?.requestFullscreen?.();
 }
 
+// ---- zoom in the big player: + / −, Ctrl + wheel (or a touchpad pinch),
+// any wheel in full screen, drag to move, double-click to zoom / reset.
+const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6];
+const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+const stage = ref(null);
+const zoom = ref(1);
+const pan = ref({ x: 0, y: 0 }); // px, from the centred position
+const dragging = ref(false);
+let drag = null;
+const zoomLabel = computed(() => `${zoom.value.toLocaleString("ru-RU", { maximumFractionDigits: 1 })}×`);
+const zoomStyle = computed(() => ({ transform: `translate(${pan.value.x}px, ${pan.value.y}px) scale(${zoom.value})` }));
+
+// Keep the zoomed picture covering its own frame: no empty gap at an edge.
+function clampPan(x, y, z) {
+  const el = stage.value;
+  if (!el || z <= 1) return { x: 0, y: 0 };
+  const mx = ((z - 1) * el.offsetWidth) / 2;
+  const my = ((z - 1) * el.offsetHeight) / 2;
+  return { x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
+}
+
+// Zoom to z; the spot at (cx, cy) - px from the picture's centre - stays put.
+function zoomTo(z, cx = 0, cy = 0) {
+  const next = Math.min(ZOOM_MAX, Math.max(1, z));
+  const k = next / zoom.value;
+  pan.value = clampPan(cx - (cx - pan.value.x) * k, cy - (cy - pan.value.y) * k, next);
+  zoom.value = next;
+}
+
+function zoomStep(dir) {
+  const z = zoom.value;
+  const next = dir > 0
+    ? ZOOM_STEPS.find((s) => s > z + 0.01) ?? ZOOM_MAX
+    : [...ZOOM_STEPS].reverse().find((s) => s < z - 0.01) ?? 1;
+  zoomTo(next);
+}
+
+function resetZoom() {
+  zoom.value = 1;
+  pan.value = { x: 0, y: 0 };
+}
+
+function fromCentre(e) {
+  const r = stage.value.getBoundingClientRect();
+  return [e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2)];
+}
+
+function onWheel(e) {
+  if (!stage.value) return;
+  // On the page a plain wheel scrolls it; in full screen there's nothing to scroll.
+  if (!e.ctrlKey && document.fullscreenElement !== viewer.value) return;
+  e.preventDefault();
+  zoomTo(zoom.value * Math.exp(-e.deltaY * 0.004), ...fromCentre(e));
+}
+
+function onDblClick(e) {
+  if (!stage.value || e.target.closest("button, a")) return;
+  if (zoom.value > 1) resetZoom();
+  else zoomTo(2, ...fromCentre(e));
+}
+
+function onPointerDown(e) {
+  if (zoom.value <= 1 || e.button !== 0 || e.target.closest("button, a")) return;
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: pan.value.x, py: pan.value.y };
+  dragging.value = true;
+  viewer.value.setPointerCapture(e.pointerId);
+}
+
+function onPointerMove(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  pan.value = clampPan(drag.px + e.clientX - drag.x, drag.py + e.clientY - drag.y, zoom.value);
+}
+
+function onPointerUp(e) {
+  if (drag && e.pointerId === drag.id) {
+    drag = null;
+    dragging.value = false;
+  }
+}
+
+// Full screen / a resized window changes the picture's size.
+function reclamp() {
+  pan.value = clampPan(pan.value.x, pan.value.y, zoom.value);
+}
+
+// Another camera starts unzoomed; while zoomed, the server sends the camera
+// at its own resolution instead of the 960 px live picture.
+watch(() => sel.value?.id, resetZoom);
+watch(() => zoom.value > 1, (on) => live.setHires(on));
+
 function feedTime(ts) {
   return clock(new Date(ts * 1000));
 }
@@ -82,12 +172,16 @@ function feedTime(ts) {
 let unmounted = false;
 onMounted(async () => {
   timer = setInterval(() => { now.value = clock(); }, 1000);
+  document.addEventListener("fullscreenchange", reclamp);
+  window.addEventListener("resize", reclamp);
   await loadCameras();
   if (!unmounted) await live.init();
 });
 onUnmounted(() => {
   unmounted = true;
   clearInterval(timer);
+  document.removeEventListener("fullscreenchange", reclamp);
+  window.removeEventListener("resize", reclamp);
 });
 </script>
 
@@ -122,15 +216,21 @@ onUnmounted(() => {
 
   <div v-else class="row" style="gap: 20px; align-items: flex-start">
     <div style="flex: 3 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-      <div ref="viewer" class="video staged" style="height: 480px">
-        <div v-if="sel?.frame" class="stage" :style="{ '--ar': sel.frame.meta.ar || 16 / 9 }">
-          <img class="frame" :src="sel.frame.url" alt="Видео с камеры" />
-          <template v-if="showAi">
-            <div v-for="p in sel.frame.meta.people" :key="p.id" class="box"
-                 :style="{ left: p.box[0] * 100 + '%', top: p.box[1] * 100 + '%', width: p.box[2] * 100 + '%', height: p.box[3] * 100 + '%', borderColor: p.color }">
-              <span class="tag" :style="{ background: p.color }">{{ p.label }}</span>
-            </div>
-          </template>
+      <div ref="viewer" class="video staged" style="height: 480px"
+           :style="{ cursor: zoom > 1 ? (dragging ? 'grabbing' : 'grab') : 'default', touchAction: zoom > 1 ? 'none' : 'auto' }"
+           @wheel="onWheel" @dblclick="onDblClick" @pointerdown="onPointerDown" @pointermove="onPointerMove"
+           @pointerup="onPointerUp" @pointercancel="onPointerUp">
+        <div v-if="sel?.frame" ref="stage" class="stage" :style="{ '--ar': sel.frame.meta.ar || 16 / 9 }">
+          <div class="zoomer" :style="zoomStyle">
+            <img class="frame" :src="sel.frame.url" alt="Видео с камеры" draggable="false" />
+            <template v-if="showAi">
+              <!-- Thin lines and small labels at any zoom. -->
+              <div v-for="p in sel.frame.meta.people" :key="p.id" class="box"
+                   :style="{ left: p.box[0] * 100 + '%', top: p.box[1] * 100 + '%', width: p.box[2] * 100 + '%', height: p.box[3] * 100 + '%', borderColor: p.color, borderWidth: 2 / zoom + 'px' }">
+                <span class="tag" :style="{ background: p.color, transform: `scale(${1 / zoom})`, transformOrigin: 'left bottom' }">{{ p.label }}</span>
+              </div>
+            </template>
+          </div>
         </div>
         <div v-if="sel && !sel.online" style="position: absolute; inset: 0; background: #0f0f0d; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 16px" class="text-2">
           <Icon name="nosignal" :size="40" style="color: var(--alert)" />
@@ -143,6 +243,12 @@ onUnmounted(() => {
           <button v-if="can('live') && live.state.value !== 'unavailable'" class="btn sm" type="button" :disabled="restarting" @click="restart">Перезапустить камеры</button>
         </div>
         <div class="bar-top"><span>{{ sel?.code }} · {{ sel?.name }}</span><span>{{ now }}</span></div>
+        <div v-if="sel?.online" class="zoom-ctl">
+          <button type="button" title="Отдалить" :disabled="zoom <= 1" @click="zoomStep(-1)">−</button>
+          <button type="button" class="lvl" title="Сбросить масштаб" :disabled="zoom <= 1" @click="resetZoom">{{ zoomLabel }}</button>
+          <button type="button" title="Приблизить. Ещё: Ctrl + колесо мыши, двойной щелчок; приближенную картинку можно двигать мышью"
+                  :disabled="zoom >= ZOOM_MAX" @click="zoomStep(1)">+</button>
+        </div>
         <div v-if="sel?.rec" style="position: absolute; left: 16px; bottom: 16px; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 8px; background: var(--alert); color: var(--bg); font-weight: 700; font-size: 13px">
           <span class="dot blink" style="background: var(--bg)"></span>Идёт запись клипа → Telegram</div>
       </div>
