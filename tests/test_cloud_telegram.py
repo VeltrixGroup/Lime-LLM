@@ -125,7 +125,8 @@ def test_test_endpoint_sends(owner: TestClient, monkeypatch) -> None:
 def test_clip_upload_delivers_to_telegram(app, owner: TestClient, monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(
-        telegram_mod, "send", lambda *a, **k: calls.append((a, k)) or True
+        telegram_mod, "send_detail",
+        lambda *a, **k: calls.append((a, k)) or telegram_mod.SendResult(True, "video")
     )
     owner.put(
         "/api/settings/telegram",
@@ -143,7 +144,9 @@ def test_clip_upload_delivers_to_telegram(app, owner: TestClient, monkeypatch) -
 
 def test_no_delivery_when_telegram_disabled(app, owner: TestClient, monkeypatch) -> None:
     calls = []
-    monkeypatch.setattr(telegram_mod, "send", lambda *a, **k: calls.append(a) or True)
+    monkeypatch.setattr(
+        telegram_mod, "send_detail", lambda *a, **k: calls.append(a) or telegram_mod.SendResult(True, "text")
+    )
     # telegram left unconfigured (disabled)
     _agent_pushes_clip(app, owner)
     assert calls == []

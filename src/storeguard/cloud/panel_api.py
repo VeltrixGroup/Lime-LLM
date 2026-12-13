@@ -239,7 +239,18 @@ def incident_out(ev: Event, names: dict[str, str]) -> dict[str, Any]:
         "date": local.strftime("%d.%m"),
         "has_clip": bool(ev.clip_path),
         "reviewed_at": services.as_utc(ev.reviewed_at).isoformat() if ev.reviewed_at else None,
+        "reviewed_via": ev.reviewed_via,
     }
+
+
+def _reviewer_name(db: Session, ev: Event) -> str | None:
+    """Who confirmed / dismissed it: a cabinet user, or a name from Telegram."""
+    if ev.reviewed_by:
+        user = db.get(User, ev.reviewed_by)
+        if user is not None:
+            name = user.full_name or user.email
+            return f"{name} · Telegram" if ev.reviewed_via else name
+    return ev.reviewed_via
 
 
 def _camera_status(db: Session, tenant_ids: list[str]) -> dict[str, Any]:
@@ -509,31 +520,30 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         ev = _incident(db, membership, event_id, "archive")
         names = _employee_names(db, {ev.employee_id} if ev.employee_id else set())
         out = incident_out(ev, names)
-        cfg = db.get(TelegramConfig, ev.tenant_id)
-        notified: list[str] = []
-        sendable = cfg is not None and cfg.enabled and cfg.bot_token and not (
-            ev.kind == "camera_offline" and not cfg.notify_offline
-        )
-        if sendable:
-            # Exactly the chats services.deliver_incident sends to.
-            chats = services.telegram_targets(db, cfg, ev)
-            by_chat = {
-                r.chat_id: r for r in db.scalars(select(TelegramRecipient).where(
-                    TelegramRecipient.tenant_id == ev.tenant_id, TelegramRecipient.chat_id.in_(chats)))
-            }
-            roles = ensure_system_roles(db, ev.tenant_id)
-            for chat in chats:
-                if chat == cfg.chat_id:
-                    notified.append("группа")
-                    continue
-                rec = by_chat.get(chat)
-                m = rec and db.scalar(select(Membership).where(
-                    Membership.tenant_id == ev.tenant_id, Membership.user_id == rec.user_id))
-                if m:
-                    role = roles.get(m.role)
-                    notified.append(m.user.full_name or (role.name if role else m.user.email))
-        out["telegram_sent_to"] = notified
+        # What really went to Telegram (recorded at each delivery), not where
+        # the incident would go under today's settings — that misled people
+        # about incidents from before a group was even connected.
+        out["telegram_deliveries"] = services.telegram_summary(ev)
+        out["reviewed_by_name"] = _reviewer_name(db, ev)
         return out
+
+    @r.post("/api/incidents/{event_id}/telegram")
+    def send_incident_to_telegram(
+        event_id: str,
+        request: Request,
+        db: Session = Depends(get_db),
+        membership: Membership = Depends(require_perm("resolve")),
+    ) -> dict:
+        """Send (or resend) one incident to Telegram now, with its clip."""
+        ev = _incident(db, membership, event_id, "resolve")
+        try:
+            results = services.deliver_incident(
+                request.app.state.session_factory, ev.id, public_base_url, manual=True
+            )
+        except services.DeliveryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        db.expire(ev)
+        return {"results": results, "telegram_deliveries": services.telegram_summary(ev)}
 
     @r.patch("/api/incidents/{event_id}")
     def review_incident(
@@ -545,10 +555,13 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         ev = _incident(db, membership, event_id, "resolve")
         ev.status = body.status
         ev.reviewed_by = membership.user_id
+        ev.reviewed_via = None
         ev.reviewed_at = services.utcnow()
         db.commit()
         names = _employee_names(db, {ev.employee_id} if ev.employee_id else set())
-        return incident_out(ev, names)
+        out = incident_out(ev, names)
+        out["reviewed_by_name"] = _reviewer_name(db, ev)
+        return out
 
     @r.get("/api/incidents/{event_id}/download")
     def download_clip(
