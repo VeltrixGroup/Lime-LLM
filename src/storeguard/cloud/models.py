@@ -324,6 +324,10 @@ class Event(Base):
     )
     clip_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     clip_content_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    #: Every Telegram delivery of this incident, newest last: ``{"at", "to",
+    #: "ok", "sent_as", "note", "manual"}`` (see services.deliver_incident).
+    #: ``None``: never sent (or from before deliveries were recorded).
+    telegram_log: Mapped[list | None] = mapped_column(JSON, nullable=True)
     #: Per-tenant running number shown as "Инцидент #N" (assigned on insert,
     #: so a late-arriving event never renumbers the others).
     number: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
@@ -337,6 +341,9 @@ class Event(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: Who reviewed it outside the cabinet, e.g. "Telegram · Анвар (@anvar)":
+    #: anyone in the alerts group may press the buttons, linked or not.
+    reviewed_via: Mapped[str | None] = mapped_column(String(200), nullable=True)
     #: Recognised employee the event is about (phone / idle / cash events).
     employee_id: Mapped[str | None] = mapped_column(
         ForeignKey("employees.id", ondelete="SET NULL"), index=True, nullable=True

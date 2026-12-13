@@ -17,7 +17,9 @@ from storeguard.cloud.tgbot import handle_update, send_reminders
 @pytest.fixture(autouse=True)
 def _no_telegram(monkeypatch):
     sent = []
-    monkeypatch.setattr(telegram_mod, "send", lambda *a, **k: sent.append((a, k)) or True)
+    monkeypatch.setattr(
+        telegram_mod, "send_detail", lambda *a, **k: sent.append((a, k)) or telegram_mod.SendResult(True, "video")
+    )
     monkeypatch.setattr(telegram_mod, "answer_callback", lambda *a, **k: None)
     monkeypatch.setattr(telegram_mod, "clear_buttons", lambda *a, **k: None)
     return sent
