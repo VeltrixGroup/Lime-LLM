@@ -340,39 +340,101 @@ def _first_frame_jpeg(clip_path: str | None) -> bytes | None:
         return None
 
 
-def deliver_incident(session_factory: sessionmaker, event_id: str, base_url: str) -> None:
-    """Send an incident to Telegram per the tenant's settings. Never raises."""
+#: Telegram deliveries kept per incident (resends included).
+_TELEGRAM_LOG_MAX = 20
+
+
+class DeliveryError(Exception):
+    """Why an incident can't be sent to Telegram right now (Russian, for the cabinet)."""
+
+
+def target_label(db: Session, cfg: TelegramConfig, ev: Event, chat: str) -> str:
+    """Who a Telegram chat is, for people: "группа" or the recipient's name."""
+    if chat == cfg.chat_id:
+        return "группа"
+    rec = db.scalar(select(TelegramRecipient).where(
+        TelegramRecipient.tenant_id == ev.tenant_id, TelegramRecipient.chat_id == chat))
+    m = rec and db.scalar(select(Membership).where(
+        Membership.tenant_id == ev.tenant_id, Membership.user_id == rec.user_id))
+    if not m:
+        return "получатель"
+    from storeguard.cloud.auth import ensure_system_roles
+
+    role = ensure_system_roles(db, ev.tenant_id).get(m.role)
+    return m.user.full_name or (role.name if role else m.user.email)
+
+
+def telegram_summary(ev: Event) -> list[dict[str, Any]]:
+    """The latest delivery to each chat this incident went to (or was tried)."""
+    latest: dict[str, dict[str, Any]] = {}
+    for entry in ev.telegram_log or []:
+        latest[str(entry.get("to", "?"))] = entry
+    return list(latest.values())
+
+
+def deliver_incident(
+    session_factory: sessionmaker, event_id: str, base_url: str, manual: bool = False
+) -> list[dict[str, Any]]:
+    """Send an incident to Telegram per the tenant's settings; record and return the results.
+
+    Each delivery is kept on the incident (``Event.telegram_log``), so the
+    cabinet shows what really went out — clip, photo or just text — and why
+    not, instead of where it would go under today's settings.
+
+    ``manual`` (the cabinet's «Отправить в Telegram»): also for kinds the
+    store doesn't send automatically, and raises :class:`DeliveryError` with
+    the reason when nothing can be sent. Automatic delivery never raises.
+    """
     try:
         with session_factory() as db:
             ev = db.get(Event, event_id)
             if ev is None:
-                return
+                return []
             cfg = db.get(TelegramConfig, ev.tenant_id)
             if cfg is None or not cfg.enabled or not cfg.bot_token:
-                return
-            if ev.kind == "camera_offline" and not cfg.notify_offline:
-                return
+                if manual:
+                    raise DeliveryError("Telegram выключен — подключите бота в «Настройки».")
+                return []
+            if ev.kind == "camera_offline" and not cfg.notify_offline and not manual:
+                return []
             targets = telegram_targets(db, cfg, ev)
             if not targets:
-                return
+                if manual:
+                    raise DeliveryError(
+                        "Некому отправить: укажите группу или подключите получателей в «Настройки»."
+                    )
+                return []
             text = incident_text(db, cfg, ev, base_url)
             markup = None
             if cfg.buttons and ev.kind != "camera_offline":
                 markup = telegram.review_keyboard(ev.id, (tg_text(cfg, "ok"), tg_text(cfg, "no")))
             video = ev.clip_path if cfg.format == "clip" else None
             photo = _first_frame_jpeg(ev.clip_path) if cfg.format == "photo" else None
-            silent = _in_quiet_hours(cfg)
-            sent = False
+            silent = _in_quiet_hours(cfg) and not manual
+            results: list[dict[str, Any]] = []
             for chat in targets:
-                sent |= telegram.send(
+                res = telegram.send_detail(
                     cfg.bot_token, chat, text,
                     video=video, photo=photo, reply_markup=markup, silent=silent,
                 )
-            if sent:
+                results.append({
+                    "at": utcnow().isoformat(timespec="seconds"),
+                    "to": target_label(db, cfg, ev, chat),
+                    "ok": res.ok,
+                    "sent_as": res.sent_as,
+                    "note": res.note[:300],
+                    "manual": manual,
+                })
+            ev.telegram_log = [*(ev.telegram_log or []), *results][-_TELEGRAM_LOG_MAX:]
+            if any(r["ok"] for r in results):
                 cfg.last_delivered_at = utcnow()
-                db.commit()
+            db.commit()
+            return results
+    except DeliveryError:
+        raise
     except Exception as exc:  # noqa: BLE001 - delivery must never crash the caller
         _console.log(f"[red]deliver_incident failed: {exc}[/red]")
+        return []
 
 
 def deliver_when_ready(

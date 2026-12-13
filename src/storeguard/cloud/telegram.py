@@ -8,6 +8,7 @@ a background task.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import requests
@@ -99,18 +100,32 @@ def deliver_clip(bot_token: str, chat_id: str, clip_path: str, caption: str) -> 
 
 def _post(bot_token: str, method: str, timeout: float = 20.0, **kwargs) -> dict | None:
     """POST a Bot API method; the decoded ``result`` on success, else ``None``."""
+    return _post_detail(bot_token, method, timeout, **kwargs)[0]
+
+
+def _hide_token(text: str, bot_token: str) -> str:
+    """Error texts include the request URL — never let the bot token through."""
+    return text.replace(bot_token, "***") if bot_token else text
+
+
+def _post_detail(
+    bot_token: str, method: str, timeout: float = 20.0, **kwargs
+) -> tuple[dict | None, str]:
+    """Like :func:`_post`, plus why it failed ("" on success)."""
     try:
         resp = requests.post(f"{api_base()}/bot{bot_token}/{method}", timeout=timeout, **kwargs)
         data = resp.json() if resp.content else {}
         if not resp.ok or not data.get("ok"):
-            _console.log(
-                f"[red]telegram.{method} failed ({resp.status_code}): {resp.text[:200]}[/red]"
-            )
-            return None
-        return data.get("result") if isinstance(data.get("result"), (dict, list)) else {}
+            reason = str(data.get("description") or resp.text[:200] or f"HTTP {resp.status_code}")
+            reason = _hide_token(reason, bot_token)
+            _console.log(f"[red]telegram.{method} failed ({resp.status_code}): {reason}[/red]")
+            return None, reason
+        result = data.get("result") if isinstance(data.get("result"), (dict, list)) else {}
+        return result, ""
     except Exception as exc:  # noqa: BLE001 - delivery must never raise
-        _console.log(f"[red]telegram.{method} error: {exc}[/red]")
-        return None
+        reason = _hide_token(f"{type(exc).__name__}: {exc}", bot_token)
+        _console.log(f"[red]telegram.{method} error: {reason}[/red]")
+        return None, reason
 
 
 def review_keyboard(event_id: str, labels: tuple[str, str]) -> str:
@@ -129,6 +144,17 @@ def review_keyboard(event_id: str, labels: tuple[str, str]) -> str:
     )
 
 
+@dataclass
+class SendResult:
+    """How one incident message went out."""
+
+    ok: bool
+    #: "video" | "photo" | "text" — what Telegram accepted ("" if nothing).
+    sent_as: str = ""
+    #: Why it failed, or why the clip/photo didn't go (sent as text instead).
+    note: str = ""
+
+
 def send(
     bot_token: str,
     chat_id: str,
@@ -138,24 +164,51 @@ def send(
     photo: bytes | None = None,
     reply_markup: str | None = None,
     silent: bool = False,
+    reply_to: int | None = None,
 ) -> bool:
     """Send one incident message as video / photo / text (falls back to text)."""
+    return send_detail(
+        bot_token, chat_id, text, video=video, photo=photo, reply_markup=reply_markup,
+        silent=silent, reply_to=reply_to,
+    ).ok
+
+
+def send_detail(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    *,
+    video: str | Path | None = None,
+    photo: bytes | None = None,
+    reply_markup: str | None = None,
+    silent: bool = False,
+    reply_to: int | None = None,
+) -> SendResult:
+    """:func:`send`, reporting what went out and why the clip didn't, if it didn't."""
     data: dict = {"chat_id": chat_id, "disable_notification": "true" if silent else "false"}
     if reply_markup:
         data["reply_markup"] = reply_markup
-    if video is not None and Path(video).is_file():
-        with Path(video).open("rb") as fh:
-            ok = _post(
-                bot_token,
-                "sendVideo",
-                timeout=60.0,
-                data={**data, "caption": text[:1024]},
-                files={"video": (Path(video).name, fh, "video/mp4")},
-            )
-        if ok is not None:
-            return True
+    if reply_to:
+        data["reply_to_message_id"] = str(reply_to)
+        data["allow_sending_without_reply"] = "true"
+    notes: list[str] = []
+    if video is not None:
+        if Path(video).is_file():
+            with Path(video).open("rb") as fh:
+                ok, why = _post_detail(
+                    bot_token,
+                    "sendVideo",
+                    timeout=60.0,
+                    data={**data, "caption": text[:1024]},
+                    files={"video": (Path(video).name, fh, "video/mp4")},
+                )
+            if ok is not None:
+                return SendResult(True, "video")
+            notes.append(f"клип не принят ({why})")
+        else:
+            notes.append("клипа нет на сервере")
     if photo:
-        ok = _post(
+        ok, why = _post_detail(
             bot_token,
             "sendPhoto",
             timeout=30.0,
@@ -163,8 +216,12 @@ def send(
             files={"photo": ("snapshot.jpg", photo, "image/jpeg")},
         )
         if ok is not None:
-            return True
-    return _post(bot_token, "sendMessage", data={**data, "text": text[:4096]}) is not None
+            return SendResult(True, "photo", "; ".join(notes))
+        notes.append(f"снимок не принят ({why})")
+    ok, why = _post_detail(bot_token, "sendMessage", data={**data, "text": text[:4096]})
+    if ok is not None:
+        return SendResult(True, "text", "; ".join(notes))
+    return SendResult(False, "", "; ".join([*notes, why]))
 
 
 def get_me(bot_token: str) -> dict | None:

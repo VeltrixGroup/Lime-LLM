@@ -73,6 +73,36 @@ async function review(status) {
   }
 }
 
+// What a delivery record says went out (see services.deliver_incident).
+function tgWhat(d) {
+  if (!d.ok) return "Не отправлено";
+  return { video: "Клип отправлен", photo: "Снимок отправлен", text: "Сообщение без клипа отправлено" }[d.sent_as] || "Отправлено";
+}
+function tgTime(iso) {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "" : t.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+const sendingTg = ref(false);
+async function sendTelegram() {
+  if (!detail.value || sendingTg.value) return;
+  const id = detail.value.id;
+  sendingTg.value = true;
+  try {
+    const out = await api(`/api/incidents/${id}/telegram`, { method: "POST" });
+    if (detail.value && detail.value.id === id) detail.value = { ...detail.value, telegram_deliveries: out.telegram_deliveries };
+    const ok = out.results.filter((r) => r.ok).length;
+    const noClip = out.results.some((r) => r.ok && r.note);
+    if (ok < out.results.length) setStatus(`Отправлено ${ok} из ${out.results.length} — причина в карточке инцидента`, true);
+    else if (noClip) setStatus("Отправлено, но без клипа — причина в карточке инцидента", true);
+    else setStatus("Отправлено в Telegram");
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    sendingTg.value = false;
+  }
+}
+
 function pickRange(r) {
   if (r === "custom") {
     showDates.value = true;
@@ -179,13 +209,24 @@ const tag = computed(() => {
         <div style="padding: 12px; border-radius: 10px; background: var(--bg-sunk); display: flex; flex-direction: column"><span class="muted" style="font-size: 12px">Уверенность ИИ</span><strong class="mono">{{ detail.score != null ? Math.round(detail.score * 100) + "%" : "—" }}</strong></div>
       </div>
 
-      <div v-if="detail.telegram_sent_to.length" style="display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 10px; background: #0f1a20; color: #b9d9ec; font-size: 14px">
-        <Icon name="send" style="color: var(--tg)" />Клип отправлен в Telegram: {{ detail.telegram_sent_to.join(", ") }}</div>
+      <div v-if="detail.status !== 'new' && detail.reviewed_at" class="muted" style="font-size: 14px">
+        {{ detail.status === "confirmed" ? "Подтвердил" : "Отметил ложной тревогой" }}:
+        <strong class="text-2">{{ detail.reviewed_by_name || "—" }}</strong> · <span class="mono">{{ tgTime(detail.reviewed_at) }}</span>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: 10px; background: #0f1a20; color: #b9d9ec; font-size: 14px">
+        <div v-for="d in detail.telegram_deliveries" :key="d.to" style="display: flex; align-items: center; gap: 10px">
+          <Icon name="send" :style="{ color: d.ok ? 'var(--tg)' : 'var(--alert)' }" />
+          <span><strong>{{ tgWhat(d) }}</strong> в Telegram: {{ d.to }} · <span class="mono">{{ tgTime(d.at) }}</span><span v-if="d.note" class="muted"> — {{ d.note }}</span></span>
+        </div>
+        <span v-if="!detail.telegram_deliveries.length" class="muted">Нет отметки об отправке в Telegram</span>
+      </div>
 
       <div class="actions">
         <button v-if="can('resolve')" class="btn danger" type="button" @click="review('confirmed')">Подтвердить нарушение</button>
         <button v-if="can('resolve')" class="btn" type="button" style="font-weight: 700" @click="review('false')">Ложная тревога</button>
         <a v-if="can('download') && detail.has_clip" class="btn" style="font-weight: 700" :href="`/api/incidents/${detail.id}/download`">Скачать клип</a>
+        <button v-if="can('resolve')" class="btn" type="button" style="font-weight: 700" :disabled="sendingTg" @click="sendTelegram">{{ sendingTg ? "Отправляем…" : "Отправить в Telegram" }}</button>
       </div>
     </div>
   </div>

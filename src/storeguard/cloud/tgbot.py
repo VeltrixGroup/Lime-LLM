@@ -113,40 +113,58 @@ def handle_update(db: Session, cfg: TelegramConfig, upd: dict) -> None:
     if action not in ("ok", "no") or not event_id:
         return
     chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
-    from_id = str((cb.get("from") or {}).get("id", ""))
+    person = cb.get("from") or {}
+    from_id = str(person.get("id", ""))
     ev = db.scalar(select(Event).where(Event.id == event_id, Event.tenant_id == cfg.tenant_id))
     if ev is None:
         return
-    # Who pressed it: a linked recipient (private chat id == their user id).
+    # Who pressed it: a linked recipient (their private chat id == their user id).
     rec = db.scalar(
         select(TelegramRecipient).where(
-            TelegramRecipient.tenant_id == cfg.tenant_id,
-            TelegramRecipient.chat_id.in_([from_id, chat_id]),
+            TelegramRecipient.tenant_id == cfg.tenant_id, TelegramRecipient.chat_id == from_id
+        )
+    ) if from_id else None
+    member = rec and db.scalar(
+        select(Membership).where(
+            Membership.tenant_id == cfg.tenant_id, Membership.user_id == rec.user_id
         )
     )
-    allowed = False
-    if rec is not None:
-        m = db.scalar(
-            select(Membership).where(
-                Membership.tenant_id == cfg.tenant_id, Membership.user_id == rec.user_id
-            )
-        )
-        allowed = m is not None and "resolve" in permissions_of(db, m)
-    if not allowed:
+    # The store chose: anyone in its alerts group may confirm / dismiss (it
+    # decides who is in the group). In a private chat, only a linked account
+    # with the right to handle incidents.
+    in_group = bool(cfg.chat_id) and chat_id == cfg.chat_id
+    if not in_group and not (member and "resolve" in permissions_of(db, member)):
         telegram.answer_callback(cfg.bot_token, cb.get("id", ""), services.tg_text(cfg, "denied"))
         return
+    name = _person_name(person)
     ev.status = INCIDENT_CONFIRMED if action == "ok" else INCIDENT_FALSE
-    ev.reviewed_by = rec.user_id
+    ev.reviewed_by = rec.user_id if member else None
+    ev.reviewed_via = f"Telegram · {name}"[:200]
     ev.reviewed_at = services.utcnow()
     db.commit()
-    telegram.answer_callback(
-        cfg.bot_token,
-        cb.get("id", ""),
-        services.tg_text(cfg, "confirmed" if action == "ok" else "dismissed"),
-    )
+    done = services.tg_text(cfg, "confirmed" if action == "ok" else "dismissed")
+    telegram.answer_callback(cfg.bot_token, cb.get("id", ""), done)
     message = cb.get("message") or {}
     if message.get("message_id") and chat_id:
         telegram.clear_buttons(cfg.bot_token, chat_id, message["message_id"])
+        if in_group:
+            # So the rest of the group sees it's handled, and by whom.
+            mark = "🔴" if action == "ok" else "🟢"
+            telegram.send(
+                cfg.bot_token, chat_id, f"{mark} {done} — {name}",
+                reply_to=message["message_id"], silent=True,
+            )
+
+
+def _person_name(person: dict) -> str:
+    """ "Анвар Каримов (@anvar)" from a Telegram user object."""
+    full = " ".join(
+        str(person.get(k) or "").strip() for k in ("first_name", "last_name")
+    ).strip()
+    username = str(person.get("username") or "").strip()
+    if full and username:
+        return f"{full} (@{username})"
+    return full or (f"@{username}" if username else f"id {person.get('id', '?')}")
 
 
 def send_reminders(db: Session, cfg: TelegramConfig, base_url: str) -> int:
