@@ -10,7 +10,8 @@ Layout:
   the whole process, owned by a single worker thread. Cameras submit frames
   to it and whatever is queued at that moment runs as one batch, so N cameras
   cost roughly one batched forward pass on the GPU instead of N separate
-  models fighting over it.
+  models fighting over it. On an NVIDIA GPU the model itself runs in a
+  helper process of its own (:class:`_ModelProcess`): see there why.
 * :class:`PersonTracker` — per-camera ByteTrack state on top of the shared
   engine, plus false-positive filtering (new-track score gate, min hits,
   static-object suppression).
@@ -21,13 +22,16 @@ Layout:
 from __future__ import annotations
 
 import concurrent.futures
+import multiprocessing
 import queue
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from multiprocessing import shared_memory
 from typing import Any
 
+import cv2
 import numpy as np
 from rich.console import Console
 from ultralytics import YOLO
@@ -46,14 +50,19 @@ _LOW_CONF = 0.1
 #: Largest number of queued frames run through YOLO in one batch.
 _MAX_BATCH = 16
 #: After a batch shared by several cameras, the detector rests for this share
-#: of the time the batch took (at most :data:`_MAX_REST_SEC`). With many
-#: cameras it would otherwise run back to back, the GPU at 100% — and the GPU
-#: also draws the screen and the browser that shows the control panel. The
-#: rest costs little: the cameras that just got their result need those few
-#: milliseconds to send their next frame anyway, so the next batch is full
-#: instead of two half-batches taking turns.
+#: of the time the *model* took on it (at most :data:`_MAX_REST_SEC`). With
+#: many cameras it would otherwise run back to back, the GPU at 100% — and the
+#: GPU also draws the screen and the browser that shows the control panel.
+#: Only the model's own time counts: resting for a share of the whole batch
+#: (preparing frames, waiting for Python) left a store PC's GPU at 31% with
+#: the detector resting a fifth of the time and the cameras looked at half as
+#: often as they could be.
 _REST_SHARE = 0.25
 _MAX_REST_SEC = 0.05
+#: Seconds to wait for the model's process to load the model and answer.
+_WORKER_START_SEC = 180.0
+#: A batch that takes longer than this means the model's process hangs.
+_WORKER_BATCH_SEC = 60.0
 
 
 class _MicroBatcher:
@@ -71,11 +80,14 @@ class _MicroBatcher:
         name: str,
         max_batch: int,
         rest_share: float = 0.0,
+        work_sec: Callable[[], float] | None = None,
     ) -> None:
         self._fn = fn
         self._max_batch = max_batch
         #: Rest after a shared batch, as a share of its run time (0 = never).
         self._rest_share = rest_share
+        #: The part of the last batch that worked the GPU (default: all of it).
+        self._work_sec = work_sec
         #: Seconds spent running batches / resting between them, and how many
         #: batches / items went through (for the load report).
         self.busy_sec = 0.0
@@ -115,27 +127,68 @@ class _MicroBatcher:
             # One frame at a time means the model is keeping up: no rest then,
             # so a lone camera never waits.
             if self._rest_share > 0 and len(batch) > 1:
-                rest = min(_MAX_REST_SEC, took * self._rest_share)
-                time.sleep(rest)
-                self.rest_sec += rest
+                work = took if self._work_sec is None else min(took, self._work_sec())
+                rest = min(_MAX_REST_SEC, work * self._rest_share)
+                if rest > 0:
+                    time.sleep(rest)
+                    self.rest_sec += rest
+
+
+def _fit(frame: np.ndarray, imgsz: int) -> tuple[np.ndarray, float, float]:
+    """``frame`` shrunk to fit ``imgsz``, and how to scale boxes back.
+
+    The model sees ``imgsz`` pixels anyway; shrinking here, on the camera's
+    own thread, lets 15 cameras do it side by side instead of the detector
+    doing them one after another while the GPU waits. Same size and method
+    as ultralytics' own letterbox, so it then has nothing left to resize.
+    """
+    h, w = frame.shape[:2]
+    r = min(imgsz / h, imgsz / w)
+    if r >= 1.0:
+        return frame, 1.0, 1.0
+    size = (max(1, round(w * r)), max(1, round(h * r)))
+    small = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+    return small, w / size[0], h / size[1]
 
 
 class _DetectionEngine:
     """One YOLO model shared by every camera in the process."""
 
-    def __init__(self, weights: str, device: str, imgsz: int, optimize: str = "off") -> None:
+    def __init__(
+        self, weights: str, device: str, imgsz: int, optimize: str = "off", own_process: bool = False
+    ) -> None:
         self.weights = weights
         self.device = device
         self.imgsz = imgsz
+        self.optimize = optimize
         # Half precision only helps (and is only supported) on CUDA.
         self.half = device.startswith("cuda")
-        self.model = YOLO(weights)
         self.runtime = "pytorch"
-        if optimize == "auto":
-            self._use_optimized()
+        #: Seconds the model itself took on the last batch / on all of them.
+        self.last_model_sec = 0.0
+        self.model_sec = 0.0
+        self.model: YOLO | None = None
+        self._worker: _ModelProcess | None = None
+        if own_process:
+            self._worker = _ModelProcess.start(weights, device, imgsz, optimize)
+        if self._worker is None:
+            self._load_here()
+        else:
+            self.runtime = self._worker.runtime
         self._batcher = _MicroBatcher(
-            self._run, name=f"yolo-{weights}", max_batch=_MAX_BATCH, rest_share=_REST_SHARE
+            self._run, name=f"yolo-{weights}", max_batch=_MAX_BATCH, rest_share=_REST_SHARE,
+            work_sec=lambda: self.last_model_sec,
         )
+
+    @property
+    def own_process(self) -> bool:
+        return self._worker is not None
+
+    def _load_here(self) -> None:
+        self.model = YOLO(self.weights)
+        self.runtime = "pytorch"
+        if self.optimize == "auto":
+            self._use_optimized()
 
     def _use_optimized(self) -> None:
         """Load the cached TensorRT engine, or build it in the background."""
@@ -175,7 +228,13 @@ class _DetectionEngine:
 
     def detect(self, frame: np.ndarray, classes: tuple[int, ...], conf: float) -> np.ndarray:
         """Return an ``(N, 6)`` array ``[x1, y1, x2, y2, score, cls]`` in pixels."""
-        return self._batcher.submit((frame, classes, conf))
+        small, sx, sy = _fit(frame, self.imgsz)
+        dets = self._batcher.submit((small, classes, conf))
+        if small is not frame and len(dets):
+            dets = dets.copy()
+            dets[:, [0, 2]] *= sx
+            dets[:, [1, 3]] *= sy
+        return dets
 
     def _predict(self, frames: list[np.ndarray], classes: tuple[int, ...], conf: float):
         return self.model.predict(
@@ -190,7 +249,40 @@ class _DetectionEngine:
         )
 
     def _run(self, items: list[tuple[np.ndarray, tuple[int, ...], float]]) -> list[np.ndarray]:
+        if self._worker is not None:
+            return self._run_in_worker(items)
+        out, model_sec = self._run_here(items)
+        self._count_model_time(model_sec)
+        return out
+
+    def _count_model_time(self, sec: float) -> None:
+        self.last_model_sec = sec
+        self.model_sec += sec
+
+    def _run_in_worker(self, items) -> list[np.ndarray]:
+        worker = self._worker
+        assert worker is not None
+        try:
+            out, self.runtime, model_sec = worker.run(items)
+        except _WorkerGone as exc:
+            # Start it again (or carry on here) and retry this batch once, so
+            # the cameras in it don't show an error for a passing problem.
+            _console.print(f"[red]Detector process stopped ({exc}); starting it again.[/red]")
+            worker.close()
+            self._worker = _ModelProcess.start(self.weights, self.device, self.imgsz, self.optimize)
+            if self._worker is None:
+                self._load_here()
+                return self._run(items)
+            out, self.runtime, model_sec = self._worker.run(items)
+        self._count_model_time(model_sec)
+        return out
+
+    def _run_here(
+        self, items: list[tuple[np.ndarray, tuple[int, ...], float]]
+    ) -> tuple[list[np.ndarray], float]:
+        """Run one batch on the model in this process; also the model's seconds."""
         out: list[np.ndarray | None] = [None] * len(items)
+        model_ms = 0.0
         groups: dict[tuple[tuple[int, ...], float], list[int]] = {}
         for i, (_, classes, conf) in enumerate(items):
             groups.setdefault((classes, conf), []).append(i)
@@ -207,24 +299,183 @@ class _DetectionEngine:
                 self.runtime = "pytorch"
                 results = self._predict(frames, classes, conf)
             for i, res in zip(idxs, results):
+                # ultralytics' per-frame share of the batch's model time
+                model_ms += float((getattr(res, "speed", None) or {}).get("inference") or 0.0)
                 boxes = res.boxes
                 if boxes is None or len(boxes) == 0:
                     out[i] = np.zeros((0, 6), dtype=np.float32)
                 else:
                     out[i] = boxes.data.cpu().numpy().astype(np.float32)[:, :6]
-        return out  # type: ignore[return-value]
+        return out, model_ms / 1000.0  # type: ignore[return-value]
+
+
+class _WorkerGone(RuntimeError):
+    """The model's process died, hung or could not be reached."""
+
+
+class _ModelProcess:
+    """The YOLO model in a helper process of its own.
+
+    Why: Python runs one thread's Python code at a time. The detector thread
+    shared that with every camera thread (tracking, zones, ReID, the live
+    view), and in one batch it hands the lock back and waits for it again at
+    every step — dozens of times. With 15 cameras busy it spent most of each
+    batch waiting its turn: on a store PC the detector was "busy" 79% of the
+    time while the GPU worked 31%. In its own process nobody competes.
+
+    Frames go through shared memory (one slot per frame of a batch, each big
+    enough for an ``imgsz``-sized frame), the boxes come back over a pipe.
+    The helper exits when the app does: its end of the pipe closes.
+    """
+
+    def __init__(self, weights: str, device: str, imgsz: int, optimize: str) -> None:
+        ctx = multiprocessing.get_context("spawn")  # CUDA can't be forked
+        self._slot = imgsz * imgsz * 3
+        self._shm = shared_memory.SharedMemory(create=True, size=_MAX_BATCH * self._slot)
+        self._conn, child = ctx.Pipe()
+        self._proc = ctx.Process(
+            target=_model_process_main,
+            args=(child, self._shm.name, self._slot, weights, device, imgsz, optimize),
+            name=f"storeguard-detector-{weights}",
+            daemon=True,
+        )
+        self.runtime = "pytorch"
+        try:
+            self._proc.start()
+            child.close()
+            reply = self._receive(_WORKER_START_SEC, "start")
+            if reply[0] != "ready":
+                raise _WorkerGone(str(reply[1]))
+            self.runtime = reply[1]
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def start(cls, weights: str, device: str, imgsz: int, optimize: str) -> _ModelProcess | None:
+        """A running helper, or ``None`` (then the model runs in this process)."""
+        try:
+            worker = cls(weights, device, imgsz, optimize)
+        except Exception as exc:  # noqa: BLE001 - detection must work regardless
+            _console.print(
+                f"[yellow]Could not run the detector in its own process ({exc}); "
+                "it runs inside the app instead (slower with many cameras).[/yellow]"
+            )
+            return None
+        _console.print(f"[green]Detector runs in its own process ({worker.runtime}).[/green]")
+        return worker
+
+    def run(self, items) -> tuple[list[np.ndarray], str, float]:
+        """Boxes for every frame, the runtime in use, and the model's seconds."""
+        if not self._proc.is_alive():
+            raise _WorkerGone(f"exit code {self._proc.exitcode}")
+        msg = []
+        for i, (frame, classes, conf) in enumerate(items):
+            fits = (
+                frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3
+                and frame.nbytes <= self._slot and i < _MAX_BATCH
+            )
+            if fits:
+                np.ndarray(frame.shape, np.uint8, buffer=self._shm.buf, offset=i * self._slot)[...] = frame
+                msg.append((frame.shape, None, tuple(classes), float(conf)))
+            else:  # an odd frame: send it as is
+                msg.append((None, frame, tuple(classes), float(conf)))
+        try:
+            self._conn.send(msg)
+        except (OSError, ValueError) as exc:
+            raise _WorkerGone(str(exc)) from exc
+        reply = self._receive(_WORKER_BATCH_SEC, "batch")
+        if reply[0] == "ok":
+            return reply[1], reply[2], reply[3]
+        raise RuntimeError(reply[1])  # one bad batch: the helper carries on
+
+    def _receive(self, timeout: float, what: str) -> tuple:
+        try:
+            if not self._conn.poll(timeout):
+                raise _WorkerGone(f"no answer to a {what} in {timeout:g} s")
+            return self._conn.recv()
+        except (EOFError, OSError) as exc:
+            raise _WorkerGone(f"{what}: {type(exc).__name__}") from exc
+
+    def close(self) -> None:
+        try:
+            self._conn.send(None)
+        except Exception:  # noqa: BLE001
+            pass
+        if self._proc.pid is not None:
+            self._proc.join(timeout=3)
+            if self._proc.is_alive():
+                self._proc.kill()
+                self._proc.join(timeout=3)
+        self._conn.close()
+        self._shm.close()
+        try:
+            self._shm.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _model_process_main(conn, shm_name: str, slot: int, weights: str, device: str,
+                        imgsz: int, optimize: str) -> None:
+    """The helper process: load the model, then run every batch it is sent."""
+    try:
+        try:
+            shm = shared_memory.SharedMemory(name=shm_name, track=False)
+        except TypeError:  # Python < 3.13
+            shm = shared_memory.SharedMemory(name=shm_name)
+        engine = _DetectionEngine(weights, device, imgsz, optimize)
+        if engine.device.startswith("cuda"):  # first batch at full speed
+            engine._run_here([(np.zeros((imgsz, imgsz, 3), np.uint8), (0,), 0.5)])
+    except BaseException as exc:  # noqa: BLE001
+        conn.send(("failed", f"{type(exc).__name__}: {exc}"))
+        return
+    conn.send(("ready", engine.runtime))
+    while True:
+        try:
+            msg = conn.recv()
+        except (EOFError, OSError, KeyboardInterrupt):
+            break  # the app is gone
+        if msg is None:
+            break
+        items = []
+        for i, (shape, frame, classes, conf) in enumerate(msg):
+            if frame is None:
+                frame = np.ndarray(shape, np.uint8, buffer=shm.buf, offset=i * slot)
+            items.append((frame, classes, conf))
+        try:
+            out, model_sec = engine._run_here(items)
+            reply: tuple = ("ok", out, engine.runtime, model_sec)
+        except Exception as exc:  # noqa: BLE001
+            reply = ("error", f"{type(exc).__name__}: {exc}")
+        del items, msg
+        try:
+            conn.send(reply)
+        except (OSError, ValueError):
+            break
 
 
 _ENGINES: dict[tuple[str, str, int, str], _DetectionEngine] = {}
 _ENGINES_LOCK = threading.Lock()
 
 
-def _get_engine(weights: str, device: str, imgsz: int, optimize: str = "off") -> _DetectionEngine:
+def _wants_own_process(setting: str, device: str) -> bool:
+    """``detector.own_process``: "auto" = on an NVIDIA GPU (see :class:`_ModelProcess`)."""
+    setting = str(setting).strip().lower()
+    if setting in ("on", "true", "yes", "1"):
+        return True
+    return setting == "auto" and device.startswith("cuda")
+
+
+def _get_engine(
+    weights: str, device: str, imgsz: int, optimize: str = "off", own_process: str = "off"
+) -> _DetectionEngine:
     key = (weights, device, imgsz, optimize)
     with _ENGINES_LOCK:
         engine = _ENGINES.get(key)
         if engine is None:
-            engine = _DetectionEngine(weights, device, imgsz, optimize)
+            engine = _DetectionEngine(
+                weights, device, imgsz, optimize, own_process=_wants_own_process(own_process, device)
+            )
             _ENGINES[key] = engine
         return engine
 
@@ -242,7 +493,9 @@ def engine_stats() -> list[dict[str, Any]]:
             "model": engine.weights,
             "device": engine.device,
             "runtime": engine.runtime,
+            "own_process": engine.own_process,
             "busy_sec": engine._batcher.busy_sec,
+            "model_sec": engine.model_sec,
             "rest_sec": engine._batcher.rest_sec,
             "batches": engine._batcher.batches,
             "frames": engine._batcher.items,
@@ -364,7 +617,9 @@ class PersonTracker:
         _log_device_once(self.device, self.person_weights)
         if self.person_weights != self.weights:
             _console.print(f"[green]People: trained model {self.person_weights}[/green]")
-        self._engine = _get_engine(self.person_weights, self.device, cfg.imgsz, cfg.optimize)
+        self._engine = _get_engine(
+            self.person_weights, self.device, cfg.imgsz, cfg.optimize, cfg.own_process
+        )
         # Loaded on first use only: the phone scenario is optional.
         self._phone_engine = self._engine if self.person_weights == self.weights else None
         self._args = IterableSimpleNamespace(
@@ -388,8 +643,11 @@ class PersonTracker:
         self.saw_someone = True
 
     @property
-    def model(self) -> YOLO:
-        """The shared YOLO model (read-only use; inference goes through the engine)."""
+    def model(self) -> YOLO | None:
+        """The shared YOLO model (read-only use; inference goes through the engine).
+
+        ``None`` while it runs in its own process.
+        """
         return self._engine.model
 
     def reset(self) -> None:
@@ -487,7 +745,9 @@ class PersonTracker:
         second forward pass, so only call it when that scenario is enabled.
         """
         if self._phone_engine is None:  # a person-only model knows no phones
-            self._phone_engine = _get_engine(self.weights, self.device, self.cfg.imgsz, self.cfg.optimize)
+            self._phone_engine = _get_engine(
+                self.weights, self.device, self.cfg.imgsz, self.cfg.optimize, self.cfg.own_process
+            )
         dets = self._phone_engine.detect(frame, (67,), float(self.cfg.conf))
         return [tuple(float(v) for v in row[:4]) for row in dets]  # type: ignore[misc]
 
