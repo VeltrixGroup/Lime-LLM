@@ -111,14 +111,22 @@ def _clean_camera_url(raw: str) -> str:
     return url
 
 
-def _zones_from_cloud(raw_zones: list[dict]) -> list[Zone] | None:
-    """Build ``Zone`` objects from the cloud's zone dicts (or ``None`` if empty)."""
-    zones = [
+def _zones_from_cloud(raw_zones: list[dict]) -> list[Zone]:
+    """Build ``Zone`` objects from the cloud's zone dicts.
+
+    A camera from the panel has exactly the zones drawn for it there; with
+    none it gets an empty list, never the ``--config`` / ``--zones`` file's.
+    Those are placeholders for a demo video (``configs/zones/hall-1.yaml``:
+    "exit" is the bottom-right corner of the picture), and every camera of a
+    store without drawn zones used to get them: anyone walking past the left
+    of a picture and then into its bottom-right corner — on the street, in an
+    aisle, at the register — was reported as "Попытка выноса товара".
+    """
+    return [
         Zone(z["name"], [tuple(p) for p in z["points"]])
         for z in raw_zones
         if z.get("points")
     ]
-    return zones or None
 
 
 def _camera_label(url: str) -> str:
@@ -568,7 +576,13 @@ def create_app(
                 process_every=body.process_every,
                 loop=False,
                 kind="camera",
-                zones=[Zone(z.name, z.points) for z in entry.zones] or None,
+                # A panel camera (it has an id) keeps only its own zones; a
+                # hand-typed URL without zones falls back to --zones.
+                zones=(
+                    [Zone(z.name, z.points) for z in entry.zones]
+                    if entry.camera_id
+                    else [Zone(z.name, z.points) for z in entry.zones] or None
+                ),
                 camera_id=entry.camera_id,
                 context=ctx,
             )

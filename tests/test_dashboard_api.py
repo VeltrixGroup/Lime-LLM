@@ -332,6 +332,72 @@ def test_cloud_session_passes_zones_and_camera_id(
     assert [z.name for z in session.zones] == ["checkout"]
 
 
+#: Like configs/zones/hall-1.yaml: zones loaded from --config / --zones.
+_FILE_ZONES = [
+    dashboard_app.Zone("shelf-1", [(0.05, 0.3), (0.45, 0.3), (0.45, 0.75), (0.05, 0.75)]),
+    dashboard_app.Zone("exit", [(0.85, 0.6), (1.0, 0.6), (1.0, 1.0), (0.85, 1.0)]),
+]
+
+
+@pytest.fixture()
+def file_zones_client(monkeypatch, tmp_path) -> TestClient:
+    monkeypatch.setattr(dashboard_app, "DetectionSession", _FakeSession)
+    app = create_app(
+        upload_dir=tmp_path / "uploads", data_dir=tmp_path / "data", zones=_FILE_ZONES
+    )
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_store_camera_without_zones_does_not_get_the_file_zones(
+    file_zones_client: TestClient, monkeypatch
+) -> None:
+    # The store PC runs with --config configs/example.yaml, whose demo zones
+    # ("exit" = bottom-right corner) went to every camera without its own:
+    # people on the street and in the aisles were reported as thieves.
+    _FakeCloudClient.config = {
+        "tenant_name": "Store A",
+        "cameras": [
+            {"id": "c1", "name": "Street", "source": "rtsp://a/1", "enabled": True, "zones": []},
+            {
+                "id": "c2",
+                "name": "Door",
+                "source": "rtsp://b/1",
+                "enabled": True,
+                "zones": [{"name": "exit", "points": [[0.4, 0.4], [0.6, 0.4], [0.5, 0.6]]}],
+            },
+        ],
+    }
+    monkeypatch.setattr(dashboard_app, "CloudClient", _FakeCloudClient)
+    res = file_zones_client.post(
+        "/api/session/cloud", json={"server": "http://cloud.local", "token": "tok"}
+    )
+    assert res.status_code == 200
+
+    zones = {s.filename: s.zones for s in file_zones_client.app.state.sessions.values()}
+    assert zones["Street"] == []
+    assert [(z.name, z.points_norm[0]) for z in zones["Door"]] == [("exit", (0.4, 0.4))]
+
+
+def test_panel_camera_object_without_zones_gets_none_from_the_file(
+    file_zones_client: TestClient,
+) -> None:
+    res = file_zones_client.post(
+        "/api/session/cameras",
+        json={
+            "urls": ["rtsp://typed.local/1"],
+            "cameras": [{"source": "rtsp://panel.local/1", "name": "Aisle", "camera_id": "cam-1"}],
+        },
+    )
+    assert res.status_code == 200
+
+    zones = {s.filename: s.zones for s in file_zones_client.app.state.sessions.values()}
+    assert zones["Aisle"] == []
+    # A hand-typed URL is the standalone `storeguard dashboard --zones` set-up.
+    [typed] = [z for name, z in zones.items() if name != "Aisle"]
+    assert [z.name for z in typed] == ["shelf-1", "exit"]
+
+
 def test_ws_frames_prefixes_session_id(client: TestClient) -> None:
     body = client.post(
         "/api/session/cameras", json={"urls": ["rtsp://a.local/1"]}
