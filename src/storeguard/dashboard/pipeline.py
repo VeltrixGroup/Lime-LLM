@@ -891,6 +891,8 @@ class DetectionSession:
         obs: list[Observation] = []
         people: list[dict] = []
         n_staff = 0
+        # No «Место кассира» drawn here: the cashier is found by staying put.
+        auto_cashier = not any(zone_kind(z.name) == "cashier" for z in self._zones)
         for t in tracks:
             gid = t.track_id
             if ctx.faces is not None:
@@ -913,6 +915,7 @@ class DetectionSession:
                 phone=phone_for is not None, idle=idle,
                 feature=self._registry.feature(gid), crop_jpeg=crop, area=area,
                 pos=(t.foot[0] / w, t.foot[1] / h) if w and h else None,
+                auto_cashier=auto_cashier,
             ))
             # overlay label / colour as in the design
             if gid in watched:

@@ -52,6 +52,20 @@ CANDIDATE_AFTER_SEC = 30.0
 #: person is the cashier for the rest of their visit (a customer leaning over
 #: the counter for a moment is not).
 CASHIER_AFTER_SEC = 10.0
+#: On a camera with no «Место кассира» zone drawn: this long (cumulative) at
+#: one spot -> the cashier. Customers served at CAM 05 stood 55 s at most
+#: (8 min of real footage, 2026-12-24); the cashier stands there for hours.
+#: Nothing to set up.
+CASHIER_STAY_SEC = 120.0
+#: "One spot": feet within this distance (fraction of the frame) of it.
+STAY_RADIUS = 0.12
+#: Away from the spot longer than this starts the count over somewhere else
+#: (a moment out of it — bending down, a jumpy box — does not).
+STAY_BREAK_SEC = 20.0
+#: Once found that way, the cashier's spot works like a drawn zone for the
+#: rest of the run (CASHIER_AFTER_SEC there): the tracker now and then gives
+#: the cashier a new id, which would otherwise wait the whole STAY time again.
+SPOT_RADIUS = 0.15
 #: Zone-name prefixes that mark staff-only areas ("служебные зоны").
 STAFF_ZONE_PREFIXES = ("staff", "служ", "склад", "storage", "back", "персонал")
 SHELF_PREFIXES = ("shelf", "полк", "стеллаж")
@@ -144,6 +158,10 @@ class Visit:
     #: Seconds at the cashier's spot; past CASHIER_AFTER_SEC this is the cashier.
     cashier_sec: float = 0.0
     cashier: bool = False
+    #: Zone-less cashier: the spot the person keeps to, and for how long.
+    stay_anchor: tuple[float, float] | None = None
+    stay_sec: float = 0.0
+    away_sec: float = 0.0
     best_crop: bytes | None = None
     best_area: float = 0.0
     feature: np.ndarray | None = None
@@ -178,6 +196,9 @@ class Observation:
     area: float = 0.0  # box area, to keep the best crop
     camera: str = ""  # who saw it (for the live feed)
     pos: tuple[float, float] | None = None  # feet point, 0..1 of the frame
+    #: The camera has no «Место кассира» zone: the cashier is whoever stays
+    #: at one spot for CASHIER_STAY_SEC.
+    auto_cashier: bool = False
 
 
 def _hour_key(ts: float) -> str:
@@ -212,6 +233,10 @@ class StoreActivity:
         self._emp_deltas: dict[tuple[str, str], _EmpDay] = {}
         self._candidates: list[dict] = []
         self._last_tick: dict[int, float] = {}
+        #: Cashier spots found on cameras without a «Место кассира» zone.
+        self._cashier_spots: dict[str, list[tuple[float, float]]] = {}
+        #: When the cashier was last seen at one of them, per camera.
+        self._spot_seen: dict[str, float] = {}
         self.feed: list[dict] = []  # live events for the UI ("Посетитель вошёл", ...)
 
     # -- queries used by the sessions --
@@ -300,6 +325,23 @@ class StoreActivity:
                     if not v.cashier and v.cashier_sec >= CASHIER_AFTER_SEC:
                         v.cashier = True
                         self._undo_visitor(v, ts)
+                elif o.auto_cashier and o.pos is not None and v.cashier:
+                    if self._at_cashier_spot(o.camera, o.pos):
+                        self._spot_seen[o.camera] = ts
+                elif o.auto_cashier and o.pos is not None:
+                    if self._at_cashier_spot(o.camera, o.pos):
+                        v.cashier_sec += dt
+                        # The cashier was just here: the same person under a
+                        # new id (customers stand across the counter) — no wait.
+                        found = (v.cashier_sec >= CASHIER_AFTER_SEC
+                                 or ts - self._spot_seen.get(o.camera, -1e9) <= REJOIN_SEC)
+                    else:
+                        found = _stay(v, o.pos, dt) >= CASHIER_STAY_SEC
+                        if found and v.stay_anchor is not None:
+                            self._cashier_spots.setdefault(o.camera, []).append(v.stay_anchor)
+                    if found:
+                        v.cashier = True
+                        self._undo_visitor(v, ts)
 
                 if v.staff_id is not None:
                     if _in_hours(ts, self.open_time, self.close_time):
@@ -352,6 +394,11 @@ class StoreActivity:
                         self._bump(ts, "paid")
                 self._staff_candidate(v, kinds, dt)
             self._close_visits(ts)
+
+    def _at_cashier_spot(self, camera: str, pos: tuple[float, float]) -> bool:
+        """``pos`` is where this camera's zone-less cashier was found (lock held)."""
+        return any(float(np.hypot(pos[0] - x, pos[1] - y)) <= SPOT_RADIUS
+                   for x, y in self._cashier_spots.get(camera, ()))
 
     def _staff_candidate(self, v: Visit, kinds: dict, dt: float) -> None:
         """Unknown person working in a staff zone or at the cashier's spot: a
@@ -478,6 +525,8 @@ class StoreActivity:
         with self._lock:
             self._visits.clear()
             self._last_tick.clear()
+            self._cashier_spots.clear()
+            self._spot_seen.clear()
             self.feed = []
 
     def take_candidates(self) -> list[dict]:
@@ -489,6 +538,23 @@ class StoreActivity:
         with self._lock:
             out, self.feed = self.feed, []
             return out
+
+
+def _stay(v: Visit, pos: tuple[float, float], dt: float) -> float:
+    """Seconds ``v`` has kept to one spot, counting this frame (``pos``, ``dt``)."""
+    if v.stay_anchor is None:
+        v.stay_anchor = pos
+    ax, ay = v.stay_anchor
+    if float(np.hypot(pos[0] - ax, pos[1] - ay)) <= STAY_RADIUS:
+        v.stay_sec += dt
+        v.away_sec = 0.0
+        # follow slow shifts of weight, not a walk away
+        v.stay_anchor = (0.95 * ax + 0.05 * pos[0], 0.95 * ay + 0.05 * pos[1])
+    else:
+        v.away_sec += dt
+        if v.away_sec > STAY_BREAK_SEC:
+            v.stay_anchor, v.stay_sec, v.away_sec = pos, 0.0, 0.0
+    return v.stay_sec
 
 
 def _blend(a: np.ndarray, b: np.ndarray, w: float = 0.2) -> np.ndarray:

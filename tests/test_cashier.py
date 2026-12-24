@@ -23,6 +23,8 @@ from storeguard.reid import IdentityRegistry
 from storeguard.staff import (
     CANDIDATE_AFTER_SEC,
     CASHIER_AFTER_SEC,
+    CASHIER_STAY_SEC,
+    STAY_BREAK_SEC,
     Observation,
     StaffGallery,
     StoreActivity,
@@ -179,3 +181,92 @@ def test_the_cashier_has_their_own_colour(monkeypatch) -> None:
     s.stop()
     assert cashier is not None
     assert cashier["label"] == "Кассир" and cashier["color"] == COLOR_CASHIER == "#C792FF"
+
+
+# -- no «Место кассира» drawn: the cashier is whoever keeps to one spot --
+
+def _keep(act: StoreActivity, gid: int, seconds: int, t0: float, pos=(0.5, 0.9), jitter=0.0,
+          auto=True, camera="CAM 05") -> float:
+    rng = np.random.default_rng(gid)
+    for i in range(seconds + 1):
+        p = (pos[0] + rng.uniform(-jitter, jitter), pos[1] + rng.uniform(-jitter, jitter))
+        act.observe([Observation(gid=gid, pos=p, auto_cashier=auto, camera=camera)], t0 + i)
+    return t0 + seconds
+
+
+def test_without_a_zone_whoever_stays_at_one_spot_becomes_the_cashier() -> None:
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    t = _keep(act, 1, int(CASHIER_STAY_SEC) - 10, t0, jitter=0.05)  # shifting weight, a jumpy box
+    assert not act.is_cashier(1)
+    assert act.flush()["visitors"][0]["entered"] == 1  # a visitor so far
+    t = _keep(act, 1, 15, t + 1, jitter=0.05)
+    assert act.is_cashier(1)
+    assert act.flush()["visitors"][0]["entered"] == -1  # not a visitor after all
+
+
+def test_without_a_zone_a_customer_served_or_browsing_is_no_cashier() -> None:
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    # Served at the counter for two minutes, then gone.
+    _keep(act, 1, 120, t0, pos=(0.5, 0.3))
+    # Walks the aisles for ten minutes, never long at one spot.
+    for i in range(600):
+        act.observe([Observation(gid=2, pos=((i % 120) / 120, 0.5), auto_cashier=True)], t0 + i)
+    assert not act.is_cashier(1) and not act.is_cashier(2)
+
+
+def test_stepping_away_briefly_keeps_the_count_but_leaving_starts_over() -> None:
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    t = _keep(act, 1, 100, t0)
+    t = _keep(act, 1, int(STAY_BREAK_SEC) - 5, t + 1, pos=(0.9, 0.2))  # to the shelf and back
+    t = _keep(act, 1, int(CASHIER_STAY_SEC) - 95, t + 1)
+    assert act.is_cashier(1)
+
+    act = StoreActivity(StaffGallery())
+    t = _keep(act, 2, 100, t0)
+    t = _keep(act, 2, int(STAY_BREAK_SEC) + 5, t + 1, pos=(0.9, 0.2))  # left for good
+    t = _keep(act, 2, int(CASHIER_STAY_SEC) - 95, t + 1)
+    assert not act.is_cashier(2)
+
+
+def test_with_a_zone_drawn_only_the_zone_makes_the_cashier() -> None:
+    act = StoreActivity(StaffGallery())
+    _keep(act, 1, int(CASHIER_STAY_SEC) * 2, 1_000_000.0, auto=False)
+    assert not act.is_cashier(1)
+
+
+def test_a_camera_without_zones_shows_the_cashier(monkeypatch) -> None:
+    s, _ = _session(monkeypatch, phones=False)
+    s._zones = []  # nobody drew «Место кассира» here
+    monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
+    monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)  # staying put makes the cashier at once
+    s.start()
+    deadline = time.time() + 5
+    cashier = None
+    while time.time() < deadline and cashier is None:
+        time.sleep(0.05)
+        _, meta, _ = s.peek_meta(0)
+        cashier = next((p for p in (meta or {}).get("people", []) if p["kind"] == "cashier"), None)
+    s.stop()
+    assert cashier is not None and cashier["label"] == "Кассир"
+
+
+def test_once_found_the_cashier_spot_works_like_a_zone() -> None:
+    """The tracker gives the cashier a new id now and then: the new id is the
+    cashier after CASHIER_AFTER_SEC at her spot, not after the whole STAY time."""
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, t0, pos=(0.52, 0.99))
+    assert act.is_cashier(1)
+    t = _keep(act, 2, 1, t + 1, pos=(0.40, 0.98))  # same person, new id: takes over at once
+    assert act.is_cashier(2)
+    t = _keep(act, 5, int(CASHIER_AFTER_SEC) - 2, t + 60, pos=(0.45, 0.97))  # back after a break
+    assert not act.is_cashier(5)
+    t = _keep(act, 5, 3, t + 1, pos=(0.45, 0.97))  # ...the spot's own 10 s
+    assert act.is_cashier(5)
+    # A customer across the counter, the same spot on another camera: no.
+    t = _keep(act, 3, 90, t + 1, pos=(0.5, 0.45))
+    t = _keep(act, 4, 90, t + 1, pos=(0.52, 0.99), camera="CAM 02")
+    assert not act.is_cashier(3) and not act.is_cashier(4)
