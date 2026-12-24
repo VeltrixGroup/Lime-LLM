@@ -929,7 +929,8 @@ class PersonTracker:
             self._phone_engine = _get_engine(
                 self.weights, self.device, self.cfg.imgsz, self.cfg.optimize, self.cfg.own_process
             )
-        dets = self._phone_engine.detect(frame, (67,), float(self.cfg.conf))
+        # Its own threshold (DetectorCfg.phone_conf), lower than for people.
+        dets = self._phone_engine.detect(frame, (67,), float(self.cfg.phone_conf))
         return [tuple(float(v) for v in row[:4]) for row in dets]  # type: ignore[misc]
 
     # -- false-positive filters -------------------------------------------

@@ -107,3 +107,22 @@ def test_tracker_uses_candidate_for_people_and_original_for_phones(tmp_path, mon
     assert made == ["yolo26s-pose.pt"] and tr.has_pose
     tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
     assert made == ["yolo26s-pose.pt", "yolo26s.pt"]
+
+
+def test_phones_have_their_own_lower_threshold(monkeypatch) -> None:
+    """A phone held under an overhead camera often scores below the people
+    threshold (0.45): the phone pass asks the model with ``phone_conf``."""
+    asked = []
+
+    class _Engine(_FakeEngine):
+        def detect(self, frame, classes, conf):
+            asked.append((classes, conf))
+            return np.zeros((0, 6), np.float32)
+
+    monkeypatch.setattr(detector, "_get_engine", lambda w, *a: _Engine(w))
+    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", pose_model="", device="cpu"))
+    tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
+    assert asked == [((67,), 0.25)]
+    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", pose_model="", device="cpu", phone_conf=0.4))
+    tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
+    assert asked[-1] == ((67,), 0.4)
