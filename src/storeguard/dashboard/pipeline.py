@@ -18,6 +18,7 @@ from storeguard.actions.shared import get_action_model
 from storeguard.config import ActionCfg, DetectorCfg
 from storeguard.dashboard.context import (
     COLOR_ALERT,
+    COLOR_CASHIER,
     COLOR_STAFF,
     COLOR_VISITOR,
     COLOR_WARN,
@@ -872,10 +873,14 @@ class DetectionSession:
         ctx = self.context
         h, w = frame.shape[:2]
         cam = self.filename
-        staff_tracks = [t for t in tracks if ctx.activity.is_staff(t.track_id)]
+        # Employees and the cashier (whoever works the register, tagged or
+        # not) are watched for phone / idle; visitors never are.
+        watched = {t.track_id for t in tracks
+                   if ctx.activity.is_staff(t.track_id) or ctx.activity.is_cashier(t.track_id)}
+        staff_tracks = [t for t in tracks if t.track_id in watched]
         events: list[Event] = []
 
-        # Phone / idle only for recognised employees, thresholds from the rules.
+        # Phone / idle thresholds come from the rules.
         self._idle.idle_sec = ctx.idle_sec
         idle_events = self._idle.update(frame, staff_tracks, ts)
         phone_events: list[Event] = []
@@ -891,13 +896,14 @@ class DetectionSession:
             if ctx.faces is not None:
                 ctx.faces.offer(cam, gid, frame, t.box, ts)
             emp_id, name = ctx.activity.label(gid)
+            cashier = gid in watched and ctx.activity.is_cashier(gid)
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
-            phone_for = self._phone.holding_for(gid, ts) if (self._phone and emp_id) else None
-            still_for = self._idle.still_for(gid, ts) if emp_id else None
+            phone_for = self._phone.holding_for(gid, ts) if (self._phone and gid in watched) else None
+            still_for = self._idle.still_for(gid, ts) if gid in watched else None
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
             area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
-            if emp_id is None and any(zone_kind(z) == "staff" for z in zones):
+            if emp_id is None and any(zone_kind(z) in ("staff", "cashier") for z in zones):
                 if ts - self._crop_at.get(gid, -1e9) >= _CROP_EVERY_SEC:
                     self._crop_at[gid] = ts
                     crop = _crop_jpeg(frame, t.box)
@@ -909,9 +915,11 @@ class DetectionSession:
                 pos=(t.foot[0] / w, t.foot[1] / h) if w and h else None,
             ))
             # overlay label / colour as in the design
-            if emp_id:
+            if gid in watched:
                 n_staff += 1
-                label, color, rec = name or "Сотрудник", COLOR_STAFF, False
+                who = _staff_title(name, cashier)
+                label, color, rec = who, COLOR_CASHIER if cashier else COLOR_STAFF, False
+                name = who
                 if phone_for is not None:
                     rec = phone_for >= ctx.phone_sec
                     color = COLOR_ALERT if rec else COLOR_WARN
@@ -938,7 +946,7 @@ class DetectionSession:
                 "box": [round(t.box[0] / w, 4), round(t.box[1] / h, 4),
                         round((t.box[2] - t.box[0]) / w, 4), round((t.box[3] - t.box[1]) / h, 4)],
                 "label": label, "color": color, "rec": rec,
-                "kind": "staff" if emp_id else "visitor",
+                "kind": "cashier" if cashier else "staff" if gid in watched else "visitor",
             })
             # Served at a register -> POS receipt cross-check: once per person
             # for the whole store, from the camera that sees them at the
@@ -983,11 +991,16 @@ class DetectionSession:
 
         # Enrich incidents: Russian text, who, how long.
         for ev in [*phone_events, *idle_events]:
-            emp_id, name = ctx.activity.label(ev.track_id)
+            emp_id, emp_name = ctx.activity.label(ev.track_id)
+            cashier = ctx.activity.is_cashier(ev.track_id)
+            name = _staff_title(emp_name, cashier)
             dur = ev.extra.get("phone_sec") or ev.extra.get("idle_sec") or 0
             base = "В телефоне" if ev.kind == "on_phone" else "Бездействие"
-            ev.message = f"{base} {fmt_duration(dur)}"
+            # "Кассир в телефоне 5 мин": an untagged cashier has no name to show.
+            ev.message = f"{base} {fmt_duration(dur)}" if emp_id else f"{name} {base.lower()} {fmt_duration(dur)}"
             ev.extra.update({"employee_id": emp_id, "duration_sec": dur, "person_id": str(ev.track_id)})
+            if cashier:
+                ev.extra["role"] = "cashier"
             ctx.add_feed(f"{name} {base.lower()} > {int(dur // 60)} мин — клип отправлен", cam, COLOR_ALERT, ts)
             events.append(ev)
         with self._lock:
@@ -1337,6 +1350,13 @@ def _quiet(fn, *args) -> None:
         fn(*args)
     except Exception as exc:  # noqa: BLE001
         _console.log(f"[yellow]{getattr(fn, '__name__', 'call')} failed: {exc}[/yellow]")
+
+
+def _staff_title(name: str, cashier: bool) -> str:
+    """What the overlay, the live feed and incidents call a watched person."""
+    if cashier:
+        return f"Кассир · {name}" if name else "Кассир"
+    return name or "Сотрудник"
 
 
 def _crop_jpeg(frame: np.ndarray, box: tuple[float, float, float, float]) -> bytes | None:
