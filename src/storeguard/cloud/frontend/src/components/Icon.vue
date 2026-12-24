@@ -23,6 +23,8 @@ const PATHS = {
   collapse: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M16 9l-3 3 3 3"/>',
   expand: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M13 9l3 3-3 3"/>',
   download: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 21h16"/>',
+  face: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="10" r="3"/><path d="M7 18c1-2.5 3-3.5 5-3.5s4 1 5 3.5"/>',
+  upload: '<path d="M12 21V9m0 0-4 4m4-4 4 4M4 3h16"/>',
 };
 </script>
 

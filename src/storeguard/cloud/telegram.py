@@ -224,6 +224,20 @@ def send_detail(
     return SendResult(False, "", "; ".join([*notes, why]))
 
 
+def send_photo(bot_token: str, chat_id: str, jpeg: bytes, caption: str = "", *, silent: bool = False) -> bool:
+    """One photo (a face) with a short caption; ``True`` if Telegram took it."""
+    data = {
+        "chat_id": chat_id,
+        "caption": caption[:1024],
+        "disable_notification": "true" if silent else "false",
+    }
+    ok, _ = _post_detail(
+        bot_token, "sendPhoto", timeout=30.0, data=data,
+        files={"photo": ("face.jpg", jpeg, "image/jpeg")},
+    )
+    return ok is not None
+
+
 def get_me(bot_token: str) -> dict | None:
     """The bot's own user (``username`` etc.), or ``None`` if the token is bad."""
     return _post(bot_token, "getMe")

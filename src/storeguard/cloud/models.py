@@ -89,6 +89,8 @@ INCIDENT_STATUSES = (INCIDENT_NEW, INCIDENT_CONFIRMED, INCIDENT_FALSE)
 KIND_CATEGORY: dict[str, str] = {
     "exit_no_pay": "theft",
     "pocket": "theft",
+    "staff_conceal": "theft",
+    "stoplist": "theft",
     "take_cash": "cash",
     "pos_mismatch": "cash",
     "refund_no_receipt": "refund",
@@ -354,6 +356,15 @@ class Event(Base):
     reminded_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: The best photo of the person's face the cameras got (small JPEG, see
+    #: :mod:`storeguard.faces`); may arrive a little after the incident.
+    face_jpeg: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    #: That face's 512-number vector: «Добавить в стоп-лист» copies it.
+    face_embedding: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: The stop-list entry a "stoplist" sighting matched.
+    stoplist_id: Mapped[str | None] = mapped_column(
+        ForeignKey("stoplist_faces.id", ondelete="SET NULL"), nullable=True
+    )
 
     tenant: Mapped["Tenant"] = relationship(back_populates="events")
 
@@ -518,6 +529,9 @@ class Employee(Base):
     samples: Mapped[list["EmployeeSample"]] = relationship(
         back_populates="employee", cascade="all, delete-orphan"
     )
+    faces: Mapped[list["EmployeeFace"]] = relationship(
+        back_populates="employee", cascade="all, delete-orphan", order_by="EmployeeFace.created_at"
+    )
 
 
 class EmployeeSample(Base):
@@ -537,6 +551,48 @@ class EmployeeSample(Base):
     )
 
     employee: Mapped["Employee"] = relationship(back_populates="samples")
+
+
+class EmployeeFace(Base):
+    """A photo of an employee's face and its vector (recognises staff by face)."""
+
+    __tablename__ = "employee_faces"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    employee_id: Mapped[str] = mapped_column(
+        ForeignKey("employees.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    #: L2-normalised 512-number AuraFace vector.
+    embedding: Mapped[list] = mapped_column(JSON, nullable=False)
+    photo_jpeg: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+
+    employee: Mapped["Employee"] = relationship(back_populates="faces")
+
+
+class StopListFace(Base):
+    """A face on the store's stop-list: seen again -> «Человек из стоп-листа»."""
+
+    __tablename__ = "stoplist_faces"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    #: What the owner wrote ("украл кофе 12.12").
+    note: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    embedding: Mapped[list] = mapped_column(JSON, nullable=False)
+    photo_jpeg: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    #: The incident it was added from (kept as text: incidents may be deleted).
+    source_event_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
 
 
 #: Staff candidate states.

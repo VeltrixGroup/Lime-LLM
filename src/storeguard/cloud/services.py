@@ -39,6 +39,7 @@ from storeguard.cloud.models import (
     Membership,
     PosReceipt,
     StaffCandidate,
+    StopListFace,
     TelegramConfig,
     TelegramRecipient,
     Tenant,
@@ -124,8 +125,15 @@ def record_event(
     ts: datetime | None = None,
     employee_id: str | None = None,
     duration_sec: float | None = None,
+    face_jpeg: bytes | None = None,
+    face_embedding: list[float] | None = None,
+    stoplist_id: str | None = None,
 ) -> Event | None:
     """Store a detection as an incident; ``None`` if its category is switched off.
+
+    ``face_jpeg`` / ``face_embedding``: the best photo of the person's face
+    the cameras had by then (see :func:`set_event_face` for a later, better
+    one). ``stoplist_id``: the stop-list entry a "stoplist" sighting matched.
 
     Raises ``ValueError`` for a camera/employee id that isn't in this tenant.
     """
@@ -144,6 +152,10 @@ def record_event(
         select(Employee.id).where(Employee.id == employee_id, Employee.tenant_id == tenant_id)
     ) is None:
         raise ValueError("employee_id is not in this tenant")
+    if stoplist_id is not None and db.scalar(
+        select(StopListFace.id).where(StopListFace.id == stoplist_id, StopListFace.tenant_id == tenant_id)
+    ) is None:
+        stoplist_id = None  # removed from the stop-list meanwhile: still an incident
     # Numbers are per store and must not repeat: when many cameras report at
     # once (all going offline together) several incidents got the same "#N".
     # One lock for this process (the store PC), plus the store's row locked
@@ -160,7 +172,55 @@ def record_event(
                         track_id, score, ts, employee_id, duration_sec)
     finally:
         _NUMBER_LOCK.release()
+    if face_jpeg or stoplist_id:
+        ev.face_jpeg = face_jpeg or None
+        ev.face_embedding = _clean_vector(face_embedding)
+        ev.stoplist_id = stoplist_id
+        db.commit()
     return ev
+
+
+#: Face vectors are 512 numbers (AuraFace); anything else is ignored.
+FACE_DIM = 512
+#: Face photos are small crops; refuse anything bigger.
+MAX_FACE_JPEG = 200_000
+
+
+def _clean_vector(vec: list[float] | None) -> list[float] | None:
+    if not vec or len(vec) != FACE_DIM:
+        return None
+    try:
+        return [round(float(v), 6) for v in vec]
+    except (TypeError, ValueError):
+        return None
+
+
+def decode_face(b64: str | None) -> bytes | None:
+    """A base64 face JPEG from the edge, or ``None`` if missing / too big / not a JPEG."""
+    if not b64:
+        return None
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if len(raw) > MAX_FACE_JPEG or not raw.startswith(b"\xff\xd8"):
+        return None
+    return raw
+
+
+def set_event_face(
+    db: Session, tenant_id: str, event_id: str, face_jpeg: bytes | None, face_embedding: list[float] | None
+) -> bool:
+    """A better face of the incident's person came after the incident was raised."""
+    ev = db.scalar(select(Event).where(Event.id == event_id, Event.tenant_id == tenant_id))
+    if ev is None or not face_jpeg:
+        return False
+    ev.face_jpeg = face_jpeg
+    vec = _clean_vector(face_embedding)
+    if vec is not None or ev.face_embedding is None:
+        ev.face_embedding = vec
+    db.commit()
+    return True
 
 
 def _new_event(db, tenant_id, number, camera_id, camera_name, person_id, kind, message,
@@ -229,6 +289,8 @@ _TEXT = {
         "confirmed": "Нарушение подтверждено",
         "dismissed": "Отмечено как ложная тревога",
         "denied": "Нет права обрабатывать инциденты",
+        "face": "Лицо",
+        "listed": "В стоп-листе",
     },
     "uz": {
         "violation": "Qoidabuzarlik",
@@ -245,6 +307,8 @@ _TEXT = {
         "confirmed": "Tasdiqlandi",
         "dismissed": "Yolg‘on signal deb belgilandi",
         "denied": "Hodisalarni ko‘rib chiqish huquqi yo‘q",
+        "face": "Yuz",
+        "listed": "Stop-ro‘yxatda",
     },
     "en": {
         "violation": "Violation",
@@ -261,6 +325,8 @@ _TEXT = {
         "confirmed": "Confirmed",
         "dismissed": "Marked as a false alarm",
         "denied": "No permission to review incidents",
+        "face": "Face",
+        "listed": "On the stop-list",
     },
 }
 
@@ -412,11 +478,15 @@ def deliver_incident(
             photo = _first_frame_jpeg(ev.clip_path) if cfg.format == "photo" else None
             silent = _in_quiet_hours(cfg) and not manual
             results: list[dict[str, Any]] = []
+            faces = _telegram_faces(db, cfg, ev)
             for chat in targets:
                 res = telegram.send_detail(
                     cfg.bot_token, chat, text,
                     video=video, photo=photo, reply_markup=markup, silent=silent,
                 )
+                if res.ok:
+                    for face_jpeg, caption in faces:
+                        telegram.send_photo(cfg.bot_token, chat, face_jpeg, caption, silent=silent)
                 results.append({
                     "at": utcnow().isoformat(timespec="seconds"),
                     "to": target_label(db, cfg, ev, chat),
@@ -435,6 +505,18 @@ def deliver_incident(
     except Exception as exc:  # noqa: BLE001 - delivery must never crash the caller
         _console.log(f"[red]deliver_incident failed: {exc}[/red]")
         return []
+
+
+def _telegram_faces(db: Session, cfg: TelegramConfig, ev: Event) -> list[tuple[bytes, str]]:
+    """Face photos sent after the clip: the person now, and (stop-list) as listed."""
+    out: list[tuple[bytes, str]] = []
+    if ev.face_jpeg:
+        out.append((ev.face_jpeg, f"{tg_text(cfg, 'face')} · #{ev.number}" if ev.number else tg_text(cfg, "face")))
+    if ev.stoplist_id:
+        entry = db.get(StopListFace, ev.stoplist_id)
+        if entry is not None and entry.photo_jpeg:
+            out.append((entry.photo_jpeg, f"{tg_text(cfg, 'listed')}: {entry.note}".strip(": ")))
+    return out
 
 
 def deliver_when_ready(
@@ -591,11 +673,21 @@ def agent_config_extras(db: Session, tenant_id: str) -> dict[str, Any]:
         for e in employees
         if e.samples
     ]
+    stoplist = db.scalars(select(StopListFace).where(StopListFace.tenant_id == tenant_id)).all()
+    faces = {
+        "employees": [
+            {"id": e.id, "name": e.name, "embeddings": [f.embedding for f in e.faces]}
+            for e in employees
+            if e.faces
+        ],
+        "stoplist": [{"id": s.id, "note": s.note, "embedding": s.embedding} for s in stoplist],
+    }
     db.commit()
     return {
         "rules": rules_dict(rules),
         "store": {"open_time": tenant.open_time, "close_time": tenant.close_time},
         "employees": gallery,
+        "faces": faces,
         "pos_enabled": pos_active(db, tenant_id),
     }
 

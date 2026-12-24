@@ -121,6 +121,8 @@ class Visit:
     last: float
     staff_id: str | None = None
     staff_name: str = ""
+    #: Recognised by face: appearance re-checks don't change it any more.
+    by_face: bool = False
     checked_at: float = -1e9
     entered: bool = False
     shelves: bool = False
@@ -210,6 +212,28 @@ class StoreActivity:
     def is_staff(self, gid: int) -> bool:
         return self.label(gid)[0] is not None
 
+    def set_staff(self, gid: int, employee_id: str, name: str, ts: float) -> None:
+        """Person ``gid`` is this employee (their face matched): sure, so it sticks."""
+        with self._lock:
+            v = self._visits.get(gid)
+            if v is None:
+                v = self._visits[gid] = Visit(gid=gid, first=ts, last=ts)
+            v.by_face = True
+            if v.staff_id != employee_id:
+                self._make_staff(v, employee_id, name, ts)
+
+    def _make_staff(self, v: Visit, employee_id: str, name: str, ts: float) -> None:
+        """Turn a "visitor" into an employee and undo their visitor counts (lock held)."""
+        v.staff_id, v.staff_name = employee_id, name
+        if v.entered:  # was counted as a visitor before we knew
+            self._bump(v.first, "entered", -1)
+            v.entered = False
+        # Undo every funnel step this "visitor" was counted for.
+        for flag in ("shelves", "checkout", "paid"):
+            if getattr(v, flag):
+                self._bump(v.flag_ts.get(flag, ts), flag, -1)
+                setattr(v, flag, False)
+
     # -- updates --
 
     def _bump(self, ts: float, field_: str, by: float = 1) -> None:
@@ -237,19 +261,11 @@ class StoreActivity:
                     v.last_pos = o.pos
                 if o.feature is not None:
                     v.feature = o.feature if v.feature is None else _blend(v.feature, o.feature)
-                if ts - v.checked_at >= RECHECK_SEC and v.feature is not None:
+                if ts - v.checked_at >= RECHECK_SEC and v.feature is not None and not v.by_face:
                     v.checked_at = ts
                     hit = self.gallery.match(v.feature)
                     if hit is not None and v.staff_id != hit[0]:
-                        v.staff_id, v.staff_name = hit[0], hit[1]
-                        if v.entered:  # was counted as a visitor before we knew
-                            self._bump(v.first, "entered", -1)
-                            v.entered = False
-                        # Undo every funnel step this "visitor" was counted for.
-                        for flag in ("shelves", "checkout", "paid"):
-                            if getattr(v, flag):
-                                self._bump(v.flag_ts.get(flag, ts), flag, -1)
-                                setattr(v, flag, False)
+                        self._make_staff(v, hit[0], hit[1], ts)
                 if o.crop_jpeg is not None and o.area >= v.best_area:
                     v.best_crop, v.best_area = o.crop_jpeg, o.area
                 kinds = {zone_kind(z): z for z in o.zones}

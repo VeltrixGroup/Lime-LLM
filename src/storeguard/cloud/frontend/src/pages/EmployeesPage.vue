@@ -9,6 +9,8 @@ const data = ref(null);
 const candidates = ref([]);
 const modal = ref(null); // { mode: "new" | "edit" | "accept", candidate?, employee? }
 const form = reactive({ name: "", position: "", employee_id: "", active: true });
+const empFaces = ref([]); // face photos of the employee being edited
+const uploading = ref(false);
 
 const STATUS_COLOR = { "На кассе": "var(--accent)", "В зале": "var(--accent)", "На складе": "var(--accent)", "На смене": "var(--accent)", "В телефоне": "var(--warn)", "Бездействие": "var(--warn)" };
 
@@ -25,6 +27,48 @@ function open(mode, extra = {}) {
   Object.assign(form, { name: "", position: "", employee_id: "", active: true });
   if (extra.employee) Object.assign(form, { name: extra.employee.name, position: extra.employee.position, active: extra.employee.active });
   modal.value = { mode, ...extra };
+  empFaces.value = [];
+  if (mode === "edit") loadFaces(extra.employee.id);
+}
+
+async function loadFaces(empId) {
+  try {
+    const items = (await api(`/api/employees/${empId}/faces`)).items;
+    if (modal.value?.employee?.id === empId) empFaces.value = items;
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+async function uploadFace(event) {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  const empId = modal.value.employee.id;
+  const body = new FormData();
+  body.append("photo", file);
+  uploading.value = true;
+  try {
+    await api(`/api/employees/${empId}/faces`, { method: "POST", body });
+    await loadFaces(empId);
+    setStatus("Фото добавлено — камеры будут узнавать сотрудника по лицу");
+    load();
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    uploading.value = false;
+  }
+}
+
+async function deleteFace(f) {
+  const empId = modal.value.employee.id;
+  try {
+    await api(`/api/employees/${empId}/faces/${f.id}`, { method: "DELETE" });
+    empFaces.value = empFaces.value.filter((x) => x.id !== f.id);
+    load();
+  } catch (err) {
+    setStatus(err.message, true);
+  }
 }
 
 async function submit() {
@@ -115,7 +159,7 @@ onMounted(load);
           <div class="who"><span class="avatar">
             <img v-if="e.samples" :src="`/api/employees/${e.id}/photo.jpg`" alt="" @error="($event.target.style.display = 'none')" />
             <template v-else>{{ initials(e.name) }}</template></span>
-            <div class="t"><strong>{{ e.name }}</strong><small>{{ e.position || "—" }}{{ e.samples ? "" : " · не узнаётся камерой" }}</small></div></div>
+            <div class="t"><strong>{{ e.name }}</strong><small>{{ e.position || "—" }}{{ e.faces ? " · узнаётся по лицу" : e.samples ? "" : " · не узнаётся камерой" }}</small></div></div>
           <span style="font-size: 14px" :style="{ color: STATUS_COLOR[e.status] || 'var(--muted)' }">{{ e.status }}</span>
           <span class="mono" :class="{ alert: e.phone_min_today >= 30 }">{{ e.phone_min_today ?? "—" }}</span>
           <span class="mono" :class="{ alert: e.idle_min_today >= 30 }">{{ e.idle_min_today ?? "—" }}</span>
@@ -145,6 +189,19 @@ onMounted(load);
         <label class="field light">Имя и фамилия<input v-model.trim="form.name" type="text" required /></label>
         <label class="field light">Должность<input v-model.trim="form.position" type="text" placeholder="Кассир" /></label>
       </template>
+      <div v-if="modal.mode === 'edit' && can('staff_tag')" class="field light">Фото лица
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+          <div v-for="f in empFaces" :key="f.id" style="position: relative; width: 64px; height: 80px; border-radius: 8px; overflow: hidden; background: var(--bg-active)">
+            <img :src="`/api/employees/${modal.employee.id}/faces/${f.id}/photo.jpg`" alt="" style="width: 100%; height: 100%; object-fit: cover" />
+            <button type="button" aria-label="Удалить фото" @click="deleteFace(f)"
+                    style="position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%; background: #000b; color: #fff; cursor: pointer; line-height: 20px">×</button>
+          </div>
+          <label class="btn sm" :style="{ cursor: uploading ? 'wait' : 'pointer' }">{{ uploading ? "Загружаем…" : "+ Добавить фото" }}
+            <input type="file" accept="image/jpeg,image/png" hidden :disabled="uploading" @change="uploadFace" /></label>
+        </div>
+        <span class="faint" style="font-size: 12px; font-weight: 400">Лицо анфас, при хорошем свете, без очков и маски; 2–3 разных фото узнаются надёжнее.
+          Фото храните только с письменного согласия сотрудника (152-ФЗ).</span>
+      </div>
       <label v-if="modal.mode === 'edit'" style="display: flex; gap: 10px; align-items: center"><input v-model="form.active" type="checkbox" class="big" />Работает (узнавать на камерах)</label>
       <div class="actions" style="justify-content: space-between">
         <button v-if="modal.mode === 'edit'" class="btn danger-ghost sm" type="button" @click="remove(modal.employee)">Удалить</button><span v-else></span>

@@ -14,6 +14,7 @@ scenario event hands it to :class:`DashboardAlertSink`, which:
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
@@ -91,6 +92,7 @@ class DashboardAlertSink:
         fps: float | None = None,
         camera_id: str | None = None,
         port=None,
+        on_sent=None,
     ) -> None:
         """Save an evidence clip for ``event`` and deliver it.
 
@@ -105,6 +107,8 @@ class DashboardAlertSink:
                 cloud attribute the event to the right camera).
             port: Where to deliver (the session's store context port). Falls
                 back to the sink's own cloud client.
+            on_sent: ``(cloud event id)``, called once the cloud has it (the
+                session keeps sending it a better face of the person).
         """
         with self._lock:
             # Per person: a second shoplifter right after the first must still alert.
@@ -120,6 +124,11 @@ class DashboardAlertSink:
         if target is not None:
             cloud_event_id = self._push_to_cloud(event, clip_path, camera_id, target)
         self._append_log(event, clip_path, camera_id, cloud_event_id)
+        if cloud_event_id and on_sent is not None:
+            try:
+                on_sent(cloud_event_id)
+            except Exception as exc:  # noqa: BLE001 - alerts must never crash the pipeline
+                _console.log(f"[yellow]DashboardAlertSink: after-send hook failed: {exc}[/yellow]")
 
     def _append_log(
         self,
@@ -137,6 +146,7 @@ class DashboardAlertSink:
         record = event_payload(event, clip_path)
         record["camera_id"] = camera_id
         record["person_id"] = (event.extra or {}).get("person_id")
+        record["has_face"] = bool((event.extra or {}).get("face_jpeg"))
         record["cloud_event_id"] = cloud_event_id
         try:
             self._events_log.parent.mkdir(parents=True, exist_ok=True)
@@ -173,9 +183,14 @@ class DashboardAlertSink:
         iso = datetime.fromtimestamp(event.ts, tz=timezone.utc).isoformat()
         extra = event.extra or {}
         kwargs = {}
-        for key in ("person_id", "employee_id", "duration_sec"):
+        for key in ("person_id", "employee_id", "duration_sec", "stoplist_id"):
             if extra.get(key) is not None:
                 kwargs[key] = extra[key]
+        if extra.get("face_jpeg"):
+            kwargs["face_jpeg_b64"] = base64.b64encode(extra["face_jpeg"]).decode("ascii")
+            vec = extra.get("face_embedding")
+            if vec is not None:
+                kwargs["face_embedding"] = [float(v) for v in vec]
         try:
             created = client.send_event(
                 event.kind,
@@ -212,8 +227,9 @@ def delivery_loop(sink: DashboardAlertSink, alert_queue: "queue.Queue") -> None:
             return
         event, frames, fps, camera_id, *rest = item
         port = rest[0] if rest else None
+        on_sent = rest[1] if len(rest) > 1 else None
         try:
-            sink.handle(event, frames, fps=fps, camera_id=camera_id, port=port)
+            sink.handle(event, frames, fps=fps, camera_id=camera_id, port=port, on_sent=on_sent)
         except Exception:  # noqa: BLE001 - delivery must never crash the pipeline
             _console.log(f"[red]DashboardAlertSink: delivery error for {event.kind}[/red]")
 

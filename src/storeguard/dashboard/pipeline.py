@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import queue
 import threading
 import time
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from rich.console import Console
 
 from storeguard.actions.shared import get_action_model
 from storeguard.config import ActionCfg, DetectorCfg
@@ -26,6 +28,7 @@ from storeguard.dashboard.context import (
 )
 from storeguard.dashboard.payment import PaymentStatusTracker
 from storeguard.detector import PersonTracker
+from storeguard.faces import MATCH_MIN_QUALITY
 from storeguard.geometry import Zone
 from storeguard.hard_frames import HardFrameCollector
 from storeguard.reid import CameraIdentities, IdentityRegistry
@@ -295,6 +298,8 @@ def _build_tracker(cfg: DetectorCfg) -> PersonTracker:
 #: "no video" error to the UI (the worker keeps retrying in the background).
 _CONNECT_TIMEOUT_SEC = 10.0
 
+_console = Console(stderr=True)
+
 #: Evidence clips hold this many seconds of buffered frames leading up to a
 #: scenario event (e.g. exit_no_pay). Trimmed by timestamp, not frame count,
 #: so it holds ~15s of real time regardless of camera fps or the "process
@@ -307,6 +312,8 @@ _RING_MAX_FRAMES = 450
 _OFFLINE_AFTER_SEC = 60.0
 #: Show the idle timer on an employee's box after this much stillness.
 _IDLE_SHOW_AFTER_SEC = 60.0
+#: After an incident, a better face of the person is still sent this long.
+_FACE_LATER_SEC = 120.0
 #: Grab a crop of a possible new employee at most this often (seconds).
 _CROP_EVERY_SEC = 5.0
 
@@ -706,7 +713,8 @@ class DetectionSession:
             if duration > 0:
                 fps = (len(snapshot) - 1) / duration
         for ev in events:
-            item = (ev, frames, fps, self.camera_id, self.context.port)
+            on_sent = self._add_person(ev)
+            item = (ev, frames, fps, self.camera_id, self.context.port, on_sent)
             try:
                 self._alert_queue.put_nowait(item)
             except queue.Full:
@@ -718,6 +726,42 @@ class DetectionSession:
                     self._alert_queue.put_nowait(item)
                 except queue.Full:
                     pass
+
+    def _add_person(self, ev: Event):
+        """Who the incident is about: the employee if recognised, and their face.
+
+        Returns what to do once the cloud has the incident: keep sending it a
+        better face of the person for :data:`_FACE_LATER_SEC` — the best
+        shot often comes after the incident (walking out past the door).
+        """
+        if ev.track_id is None or ev.track_id < 0:
+            return None
+        ctx = self.context
+        emp_id, _ = ctx.activity.label(ev.track_id)
+        if emp_id and not ev.extra.get("employee_id"):
+            ev.extra["employee_id"] = emp_id
+        if ctx.faces is None:
+            return None
+        shot = ctx.faces.best(ev.track_id)
+        if shot is not None:
+            ev.extra["face_jpeg"] = shot.jpeg
+            if _recognisable(shot):
+                ev.extra["face_embedding"] = shot.embedding
+        port, faces, gid, until = ctx.port, ctx.faces, ev.track_id, ev.ts + _FACE_LATER_SEC
+        if port is None or not hasattr(port, "set_event_face"):
+            return None
+
+        def on_sent(event_id: str) -> None:
+            def push(better) -> None:
+                vec = better.embedding.tolist() if _recognisable(better) else None
+                b64 = base64.b64encode(better.jpeg).decode("ascii")
+                threading.Thread(
+                    target=_quiet, args=(port.set_event_face, event_id, b64, vec), daemon=True
+                ).start()
+
+            faces.watch(gid, until, push)
+
+        return on_sent
 
     def _analyse_frame(
         self, frame: np.ndarray, tracks: list[Track], ts: float
@@ -741,19 +785,24 @@ class DetectionSession:
                 self._registry.mark_paid(gid)
             elif self._registry.is_paid(gid):
                 statuses[gid] = "paid"
-        # Shoplifting checks are for shoppers: employees restocking shelves
+        # "Left without paying" is for shoppers: employees restocking shelves
         # and walking out of the door used to raise "Попытка выноса товара".
-        # Taking cash from the register is checked for everyone.
-        visitors = [t for t in tracks if not self.context.activity.is_staff(t.track_id)]
+        # Hiding goods and taking cash are checked for everyone — employees
+        # steal too; an employee hiding goods is its own incident type.
+        staff = {t.track_id for t in tracks if self.context.activity.is_staff(t.track_id)}
+        visitors = [t for t in tracks if t.track_id not in staff]
         new_events = self._exit_scenario.update(frame, visitors, ts)
         failed = False
         for sc in self._action_scenarios:
             try:
-                new_events.extend(sc.update(frame, tracks if sc.kind == "take_cash" else visitors, ts))
+                new_events.extend(sc.update(frame, tracks, ts))
             except Exception as exc:  # noqa: BLE001 — never kill the camera
                 failed = True
                 with self._lock:
                     self._stats.error = f"{sc.kind} detection failed: {exc}"
+        for ev in new_events:
+            if ev.kind == "pocket" and ev.track_id in staff:
+                ev.kind = "staff_conceal"
         new_events += self._analyse(frame, tracks, statuses, ts)
         return tracks, statuses, new_events, failed
 
@@ -824,6 +873,8 @@ class DetectionSession:
         n_staff = 0
         for t in tracks:
             gid = t.track_id
+            if ctx.faces is not None:
+                ctx.faces.offer(cam, gid, frame, t.box, ts)
             emp_id, name = ctx.activity.label(gid)
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
             phone_for = self._phone.holding_for(gid, ts) if (self._phone and emp_id) else None
@@ -903,6 +954,17 @@ class DetectionSession:
                 self._crop_at.pop(g, None)
                 self._announced.discard(("phone", g))
                 self._announced.discard(("idle", g))
+
+        # Someone on the stop-list came in (their face matched).
+        if ctx.faces is not None:
+            for hit in ctx.faces.take_hits(cam):
+                note = f": {hit.note}" if hit.note else ""
+                ctx.add_feed(f"Человек из стоп-листа{note}", cam, COLOR_ALERT, ts)
+                events.append(Event(
+                    kind="stoplist", camera=cam, message=f"Человек из стоп-листа{note}"[:500],
+                    ts=hit.ts, track_id=hit.gid, score=hit.similarity,
+                    extra={"person_id": str(hit.gid), "stoplist_id": hit.entry_id},
+                ))
 
         # Enrich incidents: Russian text, who, how long.
         for ev in [*phone_events, *idle_events]:
@@ -1137,7 +1199,7 @@ class DetectionSession:
                         self._append_ring(ts, small_jpeg)
                     if new_events:
                         for ev in new_events:
-                            if ev.kind in ("exit_no_pay", "pocket", "take_cash"):
+                            if ev.kind in ("exit_no_pay", "pocket", "take_cash", "staff_conceal"):
                                 ev.message = KIND_TITLES[ev.kind]
                                 ev.extra.setdefault("person_id", str(ev.track_id))
                                 self.context.add_feed(
@@ -1242,6 +1304,23 @@ class DetectionSession:
                 self._stats.error = f"could not open source: {self.filename}"
             return False
         return True
+
+
+def _recognisable(shot) -> bool:
+    """Good enough to know the person again (a stop-list entry, an employee's face).
+
+    A blurry or turned face still gets a vector, but it matches strangers too
+    easily: such an incident keeps the photo only.
+    """
+    return shot.embedding is not None and shot.quality >= MATCH_MIN_QUALITY
+
+
+def _quiet(fn, *args) -> None:
+    """Call ``fn``; a failure is only logged (it runs off the camera thread)."""
+    try:
+        fn(*args)
+    except Exception as exc:  # noqa: BLE001
+        _console.log(f"[yellow]{getattr(fn, '__name__', 'call')} failed: {exc}[/yellow]")
 
 
 def _crop_jpeg(frame: np.ndarray, box: tuple[float, float, float, float]) -> bytes | None:

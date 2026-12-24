@@ -81,6 +81,7 @@ from storeguard.cloud.schemas import (
     CamerasOut,
     CameraUpdate,
     ChangePasswordRequest,
+    EventFaceIn,
     EventIn,
     EventOut,
     EventsOut,
@@ -493,6 +494,9 @@ def create_cloud_app(
     from storeguard.cloud.panel_api import build_panel_router
 
     app.include_router(build_panel_router(settings.public_base_url))
+    from storeguard.cloud.faces_api import build_faces_router
+
+    app.include_router(build_faces_router())
     app.include_router(build_agent_router(session_factory, settings.public_base_url))
 
     @app.get("/api/health")
@@ -1307,6 +1311,9 @@ def create_cloud_app(
                 ts=body.ts,
                 employee_id=body.employee_id,
                 duration_sec=body.duration_sec,
+                face_jpeg=services.decode_face(body.face_jpeg_b64),
+                face_embedding=body.face_embedding,
+                stoplist_id=body.stoplist_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1329,6 +1336,21 @@ def create_cloud_app(
         # (camera offline, no frames, failed upload).
         services.schedule_delivery(db, session_factory, ev, settings.public_base_url)
         return _event_out(ev)
+
+    @app.post("/api/agent/events/{event_id}/face")
+    def agent_event_face(
+        event_id: str,
+        body: EventFaceIn,
+        db: Session = Depends(get_db),
+        agent: AgentKey = Depends(current_agent),
+    ) -> dict:
+        """A better photo of the incident's person's face, found after it was raised."""
+        face = services.decode_face(body.face_jpeg_b64)
+        if face is None:
+            raise HTTPException(status_code=400, detail="face must be a JPEG under 200 KB")
+        if not services.set_event_face(db, agent.tenant_id, event_id, face, body.face_embedding):
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"ok": True}
 
     @app.post("/api/agent/events/{event_id}/clip", response_model=EventOut)
     async def agent_upload_clip(

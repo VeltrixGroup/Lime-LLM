@@ -1,0 +1,592 @@
+"""Faces: the best photo of each person's face, and whose face it is.
+
+* :class:`FaceDetector` — YuNet (OpenCV Zoo, MIT licence) through
+  ``cv2.FaceDetectorYN``: face box, 5 landmarks and a score.
+* :class:`FaceEmbedder` — AuraFace (``glintr100.onnx``, Apache-2.0, an
+  ArcFace-style ResNet100) through ONNX Runtime: one 512-number vector per
+  face; two photos of one person give vectors pointing the same way.
+* :func:`face_quality` — how good a shot is for showing and recognising:
+  size, sharpness, how frontal, detector score.
+* :class:`FaceWatch` — one per store. Cameras :meth:`~FaceWatch.offer` the
+  people they track (cheap: a crop of the head area is queued); a background
+  thread finds the face, keeps each person's best shot and compares it with
+  the employees' faces (→ "this is staff") and the stop-list (→ an alert).
+
+Both models allow commercial use — unlike the popular InsightFace
+(buffalo_l, SCRFD) and AdaFace weights, which are non-commercial. They are
+downloaded once into ``models/faces/`` (checked against their SHA-256).
+
+Ceiling cameras see faces small and from above: aisle cameras give few
+usable faces, the door and the register give most. Every face is optional —
+without one an incident is still raised, just without the photo.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import queue
+import threading
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+from rich.console import Console
+
+_console = Console(stderr=True)
+
+MODELS_DIR = Path("models/faces")
+#: name -> (url, sha256, size in bytes)
+MODEL_FILES = {
+    "face_detection_yunet_2026may.onnx": (
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+        "face_detection_yunet_2026may.onnx",
+        "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
+        229_738,
+    ),
+    "glintr100.onnx": (
+        "https://huggingface.co/fal/AuraFace-v1/resolve/main/glintr100.onnx",
+        "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60",
+        260_694_151,
+    ),
+}
+DETECTOR_FILE = "face_detection_yunet_2026may.onnx"
+EMBEDDER_FILE = "glintr100.onnx"
+
+#: Where ArcFace-style models expect the 5 landmarks on a 112x112 face
+#: (viewer's left eye, right eye, nose tip, left and right mouth corner).
+ARCFACE_DST = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+     [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
+)
+
+#: Faces narrower than this (pixels of the camera frame) are ignored.
+MIN_FACE_PX = 20
+#: ...and narrower than this are kept as a photo but not recognised.
+MIN_EMBED_PX = 28
+#: A new shot replaces the kept one only if it is this much better.
+IMPROVE_BY = 1.08
+#: Cosine similarity for "this is employee X" / "this is someone on the stop-list".
+STAFF_FACE_THRESHOLD = 0.42
+STOPLIST_THRESHOLD = 0.45
+#: A face must be at least this good to say whose it is (staff or stop-list)
+#: or to become a reference face. Blurry, small or turned faces resemble
+#: strangers too easily: a stranger taken for an employee would skip the
+#: exit check, and their theft would be reported under that employee's name.
+MATCH_MIN_QUALITY = 0.35
+#: Each person's head area is looked at about this often (seconds).
+OFFER_EVERY_SEC = 0.5
+#: ...and much less often once their face is already very good.
+OFFER_EVERY_GOOD_SEC = 3.0
+GOOD_ENOUGH = 0.85
+#: People unseen this long are forgotten (their best shot goes with them).
+FORGET_AFTER_SEC = 900.0
+#: A stop-list person raises one alert per this many seconds at most.
+STOPLIST_REPEAT_SEC = 3600.0
+
+
+def enabled() -> bool:
+    """Faces are on unless ``STOREGUARD_FACES=0``."""
+    return os.environ.get("STOREGUARD_FACES", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_models(models_dir: Path = MODELS_DIR, download: bool = True) -> bool:
+    """Make sure both model files are present (downloading them if allowed).
+
+    Returns ``False`` (and logs why) when a file is missing and can't be
+    fetched; the rest of the app runs as before, just without faces.
+    """
+    models_dir = Path(models_dir)
+    for name, (url, sha, size) in MODEL_FILES.items():
+        path = models_dir / name
+        if path.is_file() and path.stat().st_size == size:
+            continue
+        if not download:
+            return False
+        try:
+            models_dir.mkdir(parents=True, exist_ok=True)
+            part = path.with_suffix(path.suffix + ".part")
+            _console.log(f"Faces: downloading {name} ({size / 1e6:.1f} MB)…")
+            with urllib.request.urlopen(url, timeout=60) as resp, part.open("wb") as out:  # noqa: S310 - fixed https URLs
+                while chunk := resp.read(1 << 20):
+                    out.write(chunk)
+            if _sha256(part) != sha:
+                part.unlink(missing_ok=True)
+                _console.log(f"[red]Faces: {name} did not match its checksum; not used.[/red]")
+                return False
+            part.replace(path)
+        except Exception as exc:  # noqa: BLE001 - faces are optional
+            _console.log(
+                f"[yellow]Faces: could not download {name} ({exc}). Put it into "
+                f"{models_dir}/ by hand to turn face recognition on.[/yellow]"
+            )
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- models
+
+
+@dataclass
+class Face:
+    """One face found in an image (pixels of that image)."""
+
+    box: tuple[float, float, float, float]  # x, y, w, h
+    landmarks: np.ndarray  # (5, 2)
+    score: float
+
+
+class FaceDetector:
+    """YuNet. Thread-safe (one lock: ``cv2.FaceDetectorYN`` is not)."""
+
+    def __init__(self, path: str | Path, score: float = 0.6) -> None:
+        self._det = cv2.FaceDetectorYN.create(str(path), "", (320, 320), score, 0.3, 50)
+        self._lock = threading.Lock()
+
+    def detect(self, image: np.ndarray) -> list[Face]:
+        h, w = image.shape[:2]
+        if h < 10 or w < 10:
+            return []
+        with self._lock:
+            self._det.setInputSize((w, h))
+            _, rows = self._det.detect(image)
+        if rows is None:
+            return []
+        return [
+            Face(box=tuple(float(v) for v in r[:4]), landmarks=r[4:14].reshape(5, 2).astype(np.float32),
+                 score=float(r[14]))
+            for r in rows
+        ]
+
+
+class FaceEmbedder:
+    """AuraFace: aligned 112x112 face -> L2-normalised 512-d vector."""
+
+    def __init__(self, path: str | Path, threads: int = 2) -> None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        self._session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+        self._input = self._session.get_inputs()[0].name
+
+    def embed(self, aligned_bgr: np.ndarray) -> np.ndarray:
+        """One face (and its mirror image, averaged: steadier on poor faces)."""
+        rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+        x = (rgb - 127.5) / 127.5
+        x = x.transpose(2, 0, 1)
+        out = [self._session.run(None, {self._input: v[None]})[0][0] for v in (x, x[:, :, ::-1].copy())]
+        vec = out[0] + out[1]
+        return (vec / max(float(np.linalg.norm(vec)), 1e-12)).astype(np.float32)
+
+
+def align(image: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
+    """Warp a face so its eyes, nose and mouth sit where the embedder expects."""
+    m, _ = cv2.estimateAffinePartial2D(landmarks.astype(np.float32), ARCFACE_DST, method=cv2.LMEDS)
+    if m is None:
+        m = cv2.getAffineTransform(landmarks[:3].astype(np.float32), ARCFACE_DST[:3])
+    return cv2.warpAffine(image, m, (112, 112), borderValue=0)
+
+
+def face_quality(image: np.ndarray, face: Face, scale: float = 1.0) -> float:
+    """0..1: how good this shot is to show and to recognise.
+
+    ``scale``: how much ``image`` was enlarged from the camera frame (the
+    size criterion counts camera pixels, not upscaled ones).
+    """
+    x, y, w, h = face.box
+    width = w / scale
+    size_q = float(np.clip((width - MIN_FACE_PX) / (90 - MIN_FACE_PX), 0, 1))
+    lm = face.landmarks
+    eye_l, eye_r, nose = lm[0], lm[1], lm[2]
+    eye_dist = float(np.linalg.norm(eye_r - eye_l))
+    if eye_dist < 1:
+        return 0.0
+    mid = (eye_l + eye_r) / 2
+    yaw = abs(float(nose[0] - mid[0])) / eye_dist  # 0 frontal, ~0.5 profile
+    drop = float(nose[1] - mid[1]) / eye_dist  # ~0.6 frontal; small: seen from above
+    roll = abs(float(np.degrees(np.arctan2(eye_r[1] - eye_l[1], eye_r[0] - eye_l[0]))))
+    frontal_q = (
+        float(np.clip(1 - yaw / 0.45, 0, 1))
+        * float(np.clip(drop / 0.45, 0, 1))
+        * float(np.clip(1 - max(0.0, roll - 15) / 30, 0, 1))
+    )
+    x0, y0 = max(0, int(x)), max(0, int(y))
+    crop = image[y0:int(y + h), x0:int(x + w)]
+    if crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(cv2.resize(crop, (64, 64)), cv2.COLOR_BGR2GRAY)
+    sharp_q = float(np.clip(cv2.Laplacian(gray, cv2.CV_32F).var() / 250.0, 0, 1))
+    q = (0.35 * size_q + 0.2 * sharp_q + 0.45 * frontal_q) * min(1.0, face.score / 0.9)
+    return round(float(np.clip(q, 0, 1)), 3)
+
+
+def _face_jpeg(image: np.ndarray, face: Face, max_side: int = 200) -> bytes | None:
+    """The head around a face (some hair and chin), as a small JPEG."""
+    x, y, w, h = face.box
+    cx, cy, side = x + w / 2, y + h / 2, max(w, h) * 1.7
+    x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    x1, y1 = int(min(image.shape[1], cx + side / 2)), int(min(image.shape[0], cy + side / 2))
+    crop = image[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None
+    k = max_side / max(crop.shape[:2])
+    if k < 1:
+        crop = cv2.resize(crop, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    elif k > 1:
+        crop = cv2.resize(crop, None, fx=min(k, 3.0), fy=min(k, 3.0), interpolation=cv2.INTER_CUBIC)
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return buf.tobytes() if ok else None
+
+
+class FaceModels:
+    """Detector + embedder, loaded once per process and shared by every store."""
+
+    def __init__(self, detector: FaceDetector, embedder: FaceEmbedder) -> None:
+        self.detector = detector
+        self.embedder = embedder
+
+    def from_photo(self, jpeg: bytes) -> tuple[np.ndarray, bytes, float] | None:
+        """The largest face of an uploaded photo: ``(embedding, face JPEG, quality)``."""
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        # YuNet finds faces of ~10-300 px: shrink big photos, try a few sizes.
+        for long_side in (640, 1024, 320):
+            k = min(1.0, long_side / max(img.shape[:2]))
+            small = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else img
+            faces = self.detector.detect(small)
+            if faces:
+                face = max(faces, key=lambda f: f.box[2] * f.box[3])
+                if face.box[2] < MIN_EMBED_PX:
+                    continue
+                return (
+                    self.embedder.embed(align(small, face.landmarks)),
+                    _face_jpeg(small, face) or b"",
+                    face_quality(small, face),
+                )
+        return None
+
+
+_models: FaceModels | None = None
+_models_state = "idle"  # idle | loading | ready | failed
+_models_lock = threading.Lock()
+
+
+def models_state() -> str:
+    return _models_state
+
+
+def get_models(wait: bool = False, models_dir: Path = MODELS_DIR) -> FaceModels | None:
+    """The shared models, loading (and first downloading) them in the background.
+
+    Returns ``None`` until they are ready, so a camera never waits for a
+    261 MB download; ``wait=True`` loads in the caller's thread instead.
+    """
+    global _models_state
+    with _models_lock:
+        if _models is not None or _models_state == "failed" or not enabled():
+            return _models
+        if _models_state == "loading":
+            return None
+        _models_state = "loading"
+    if wait:
+        _load(models_dir)
+        return _models
+    threading.Thread(target=_load, args=(models_dir,), name="faces-load", daemon=True).start()
+    return None
+
+
+def _load(models_dir: Path) -> None:
+    global _models, _models_state
+    try:
+        # Check the runtime before a 261 MB download it couldn't use (the
+        # cloud image ships without the detection stack).
+        import onnxruntime  # noqa: F401
+
+        if not ensure_models(models_dir):
+            _models_state = "failed"
+            return
+        _models = FaceModels(
+            FaceDetector(Path(models_dir) / DETECTOR_FILE),
+            FaceEmbedder(Path(models_dir) / EMBEDDER_FILE),
+        )
+        _models_state = "ready"
+        _console.log("[green]Faces: YuNet + AuraFace loaded.[/green]")
+    except Exception as exc:  # noqa: BLE001 - faces are optional
+        _models_state = "failed"
+        _console.log(f"[yellow]Faces: could not load the models ({exc}); running without faces.[/yellow]")
+
+
+# ---------------------------------------------------------------- per store
+
+
+@dataclass
+class FaceShot:
+    """The best face seen so far of one person."""
+
+    jpeg: bytes
+    quality: float
+    width: float  # face width in camera pixels
+    camera: str
+    ts: float
+    embedding: np.ndarray | None = None
+
+
+@dataclass
+class StopHit:
+    """A stop-list person was seen: raised as an incident by that camera."""
+
+    camera: str
+    gid: int
+    ts: float
+    entry_id: str
+    note: str
+    similarity: float
+    shot: FaceShot
+
+
+@dataclass
+class _Person:
+    last_offer: float = -1e9
+    last_seen: float = 0.0
+    best: FaceShot | None = None
+    staff_id: str | None = None
+    stop_alerted: dict = field(default_factory=dict)  # entry id -> ts
+    #: Callbacks wanting a better face later (incidents raised before one).
+    watchers: list = field(default_factory=list)  # [(until_ts, callback)]
+
+
+@dataclass
+class _Gallery:
+    ids: list[str]
+    names: list[str]
+    owner: np.ndarray  # (n,) index into ids for each row
+    bank: np.ndarray  # (n, 512)
+
+    @classmethod
+    def build(cls, items: list[tuple[str, str, list]]) -> _Gallery:
+        ids, names, owner, rows = [], [], [], []
+        for item_id, name, vectors in items:
+            vecs = [np.asarray(v, dtype=np.float32) for v in vectors if v is not None and len(v)]
+            if not vecs:
+                continue
+            ids.append(item_id)
+            names.append(name)
+            for v in vecs:
+                owner.append(len(ids) - 1)
+                rows.append(v / max(float(np.linalg.norm(v)), 1e-12))
+        bank = np.stack(rows) if rows else np.zeros((0, 512), np.float32)
+        return cls(ids, names, np.asarray(owner, dtype=np.int32), bank)
+
+    def match(self, vec: np.ndarray) -> tuple[str, str, float] | None:
+        if not len(self.bank) or self.bank.shape[1] != vec.shape[0]:
+            return None
+        sims = self.bank @ vec
+        i = int(np.argmax(sims))
+        k = int(self.owner[i])
+        return self.ids[k], self.names[k], float(sims[i])
+
+
+class FaceWatch:
+    """Best face per person of one store, matched against staff and the stop-list.
+
+    Args:
+        models: Shared :class:`FaceModels`, or a callable returning them once
+            loaded (``None`` until then — offers are ignored meanwhile).
+        on_staff: ``(gid, employee_id, name, ts)``, when a face is an employee's.
+        sync: Process offers in the caller's thread (tests).
+    """
+
+    def __init__(
+        self,
+        models: FaceModels | Callable[[], FaceModels | None] | None,
+        on_staff: Callable[[int, str, str, float], None] | None = None,
+        sync: bool = False,
+    ) -> None:
+        self._models = models
+        self.on_staff = on_staff
+        self._sync = sync
+        self._people: dict[int, _Person] = {}
+        self._staff = _Gallery.build([])
+        self._stop = _Gallery.build([])
+        self._hits: list[StopHit] = []
+        self._lock = threading.Lock()
+        self._queue: queue.Queue = queue.Queue(maxsize=48)
+        self._thread: threading.Thread | None = None
+        self._closing = threading.Event()
+
+    # -- galleries --
+
+    def load(self, cfg: dict | None) -> None:
+        """``{"employees": [{"id", "name", "embeddings"}], "stoplist": [{"id", "note", "embedding"}]}``."""
+        cfg = cfg or {}
+        staff = _Gallery.build(
+            [(e["id"], e.get("name", ""), e.get("embeddings") or []) for e in cfg.get("employees") or []]
+        )
+        stop = _Gallery.build(
+            [(s["id"], s.get("note", ""), [s.get("embedding")]) for s in cfg.get("stoplist") or []]
+        )
+        with self._lock:
+            self._staff, self._stop = staff, stop
+
+    @property
+    def models(self) -> FaceModels | None:
+        m = self._models
+        return m() if callable(m) else m
+
+    # -- camera side (cheap) --
+
+    def offer(
+        self, camera: str, gid: int, frame: np.ndarray,
+        box: tuple[float, float, float, float], ts: float,
+    ) -> None:
+        """A camera sees person ``gid`` at ``box`` (x1, y1, x2, y2 of ``frame``)."""
+        with self._lock:
+            p = self._people.get(gid)
+            if p is None:
+                p = self._people[gid] = _Person()
+            p.last_seen = ts
+            every = OFFER_EVERY_GOOD_SEC if p.best and p.best.quality >= GOOD_ENOUGH else OFFER_EVERY_SEC
+            if ts - p.last_offer < every:
+                return
+            p.last_offer = ts
+        x1, y1, x2, y2 = box
+        bw, bh = x2 - x1, y2 - y1
+        if bh < 2 * MIN_FACE_PX or bw < MIN_FACE_PX:
+            return
+        # The head is at the top of the box (cameras hang high).
+        hx0, hx1 = max(0, int(x1 - 0.1 * bw)), min(frame.shape[1], int(x2 + 0.1 * bw))
+        hy0 = max(0, int(y1 - 0.05 * bh))
+        hy1 = min(frame.shape[0], int(y1 + max(0.45 * bh, 1.6 * min(bw, bh) * 0.6)))
+        head = frame[hy0:hy1, hx0:hx1]
+        if head.size == 0:
+            return
+        item = (camera, gid, head.copy(), (hx0, hy0), ts)
+        if self._sync:
+            self._process(*item)
+            return
+        self._ensure_thread()
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            pass  # busy: the next offer comes in half a second
+
+    def best(self, gid: int) -> FaceShot | None:
+        with self._lock:
+            p = self._people.get(gid)
+            return p.best if p else None
+
+    def watch(self, gid: int, until_ts: float, callback: Callable[[FaceShot], None]) -> None:
+        """Call ``callback(shot)`` whenever ``gid`` gets a better face before ``until_ts``."""
+        with self._lock:
+            p = self._people.setdefault(gid, _Person())
+            p.watchers.append((until_ts, callback))
+
+    def take_hits(self, camera: str) -> list[StopHit]:
+        """Stop-list sightings on ``camera``, each returned once."""
+        with self._lock:
+            mine = [h for h in self._hits if h.camera == camera]
+            if mine:
+                self._hits = [h for h in self._hits if h.camera != camera]
+            return mine
+
+    # -- worker --
+
+    def _ensure_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="faces", daemon=True)
+            self._thread.start()
+
+    def close(self) -> None:
+        self._closing.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _run(self) -> None:
+        while not self._closing.is_set():
+            item = self._queue.get()
+            if item is None:
+                return
+            try:
+                self._process(*item)
+            except Exception as exc:  # noqa: BLE001 - never stop the faces thread
+                _console.log(f"[yellow]Faces: {exc}[/yellow]")
+
+    def _process(self, camera: str, gid: int, head: np.ndarray, origin, ts: float) -> None:
+        models = self.models
+        if models is None:
+            return
+        # Small heads are enlarged: YuNet's own smallest faces are ~10 px.
+        scale = 1.0
+        if max(head.shape[:2]) < 200:
+            scale = min(3.0, 200 / max(head.shape[:2]))
+            head = cv2.resize(head, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        faces = [f for f in models.detector.detect(head) if f.box[2] / scale >= MIN_FACE_PX]
+        if not faces:
+            return
+        face = max(faces, key=lambda f: f.score * f.box[2] * f.box[3])
+        q = face_quality(head, face, scale)
+        width = face.box[2] / scale
+        with self._lock:
+            p = self._people.setdefault(gid, _Person())
+            if p.best is not None and q < p.best.quality * IMPROVE_BY:
+                return
+        jpeg = _face_jpeg(head, face)
+        if jpeg is None:
+            return
+        emb = models.embedder.embed(align(head, face.landmarks)) if width >= MIN_EMBED_PX else None
+        shot = FaceShot(jpeg=jpeg, quality=q, width=round(width, 1), camera=camera, ts=ts, embedding=emb)
+        with self._lock:
+            p = self._people.setdefault(gid, _Person())
+            if p.best is not None and q < p.best.quality * IMPROVE_BY:
+                return  # another camera's better shot won meanwhile
+            if p.best is not None and emb is None and p.best.embedding is not None:
+                shot.embedding = p.best.embedding  # keep a usable vector
+            p.best = shot
+            watchers = [cb for until, cb in p.watchers if ts <= until]
+            p.watchers = [(u, cb) for u, cb in p.watchers if ts <= u]
+            clear = emb is not None and q >= MATCH_MIN_QUALITY
+            staff_hit = self._staff.match(emb) if clear else None
+            stop_hit = self._stop.match(emb) if clear else None
+            new_staff = None
+            if staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD and p.staff_id != staff_hit[0]:
+                p.staff_id = staff_hit[0]
+                new_staff = staff_hit
+            if (
+                stop_hit is not None
+                and stop_hit[2] >= STOPLIST_THRESHOLD
+                and p.staff_id is None
+                and ts - p.stop_alerted.get(stop_hit[0], -1e9) >= STOPLIST_REPEAT_SEC
+            ):
+                p.stop_alerted[stop_hit[0]] = ts
+                self._hits.append(StopHit(camera, gid, ts, stop_hit[0], stop_hit[1], round(stop_hit[2], 3), shot))
+            self._forget(ts)
+        if new_staff is not None and self.on_staff is not None:
+            self.on_staff(gid, new_staff[0], new_staff[1], ts)
+        for cb in watchers:
+            try:
+                cb(shot)
+            except Exception as exc:  # noqa: BLE001
+                _console.log(f"[yellow]Faces: incident face update failed: {exc}[/yellow]")
+
+    def _forget(self, ts: float) -> None:
+        if len(self._people) < 300:
+            return
+        for gid in [g for g, p in self._people.items() if ts - p.last_seen > FORGET_AFTER_SEC]:
+            del self._people[gid]
