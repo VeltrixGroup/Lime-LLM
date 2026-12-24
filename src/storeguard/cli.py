@@ -1082,6 +1082,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     """Entry point for the ``storeguard`` console script."""
+    from .faults import enable_crash_traces
+
+    # A native crash (SIGSEGV in OpenCV / FFmpeg / torch) would otherwise
+    # leave nothing but "status=11/SEGV" in the service log.
+    enable_crash_traces()
     args = build_parser().parse_args(argv)
     try:
         args.func(args)
