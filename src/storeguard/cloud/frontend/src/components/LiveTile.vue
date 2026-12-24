@@ -12,7 +12,8 @@ defineProps({
 <template>
   <div class="video staged" :style="{ height, borderRadius: '10px' }">
     <div v-if="frame" class="stage" :style="{ '--ar': frame.meta.ar || 16 / 9 }">
-      <img class="frame" :src="frame.url" alt="" />
+      <!-- stale: kept from the last visit, the fresh picture is on its way -->
+      <img class="frame" :src="frame.url" alt="" :style="{ opacity: frame.stale ? 0.5 : 1 }" />
       <template v-if="boxes">
         <div v-for="p in frame.meta.people" :key="p.id" class="box"
              :style="{ left: p.box[0] * 100 + '%', top: p.box[1] * 100 + '%', width: p.box[2] * 100 + '%', height: p.box[3] * 100 + '%', borderColor: p.color, borderWidth: '1.5px', borderRadius: '3px' }"></div>

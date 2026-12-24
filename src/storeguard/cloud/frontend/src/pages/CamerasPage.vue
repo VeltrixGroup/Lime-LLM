@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { api } from "../api";
 import { can, clock, setStatus } from "../store";
 import { useLive } from "../composables/useLive";
+import { useCameras } from "../composables/useCameras";
 import Icon from "../components/Icon.vue";
 import LiveTile from "../components/LiveTile.vue";
 import CameraFormModal from "../components/CameraFormModal.vue";
@@ -12,8 +13,8 @@ import CameraDefaults from "../components/CameraDefaults.vue";
 const route = useRoute();
 const router = useRouter();
 const setup = computed(() => route.query.setup === "2");
-const live = useLive({ autostart: true, withFeed: true });
-const cameras = ref([]);
+const live = useLive({ autostart: true });
+const { cameras, loaded: camerasLoaded } = useCameras();
 const selected = ref(route.query.cam || null);
 const showAi = ref(true);
 const now = ref(clock());
@@ -25,6 +26,7 @@ let timer = null;
 async function loadCameras() {
   try {
     cameras.value = (await api("/api/cameras")).cameras || [];
+    camerasLoaded.value = true;
   } catch (err) {
     setStatus(err.message, true);
   }
@@ -169,16 +171,16 @@ function feedTime(ts) {
   return clock(new Date(ts * 1000));
 }
 
-let unmounted = false;
 onMounted(async () => {
   timer = setInterval(() => { now.value = clock(); }, 1000);
   document.addEventListener("fullscreenchange", reclamp);
   window.addEventListener("resize", reclamp);
+  // Both at once: the cameras and their last pictures are already on screen
+  // from the last visit; neither waits for the other over a slow link.
+  live.init();
   await loadCameras();
-  if (!unmounted) await live.init();
 });
 onUnmounted(() => {
-  unmounted = true;
   clearInterval(timer);
   document.removeEventListener("fullscreenchange", reclamp);
   window.removeEventListener("resize", reclamp);
@@ -210,7 +212,7 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <div v-if="!cameras.length" class="card empty">
+  <div v-if="camerasLoaded && !cameras.length" class="card empty">
     Камер пока нет. <a v-if="can('cams_edit')" href="#" @click.prevent="editing = 'new'">Добавьте первую камеру</a>
   </div>
 
@@ -222,7 +224,8 @@ onUnmounted(() => {
            @pointerup="onPointerUp" @pointercancel="onPointerUp">
         <div v-if="sel?.frame" ref="stage" class="stage" :style="{ '--ar': sel.frame.meta.ar || 16 / 9 }">
           <div class="zoomer" :style="zoomStyle">
-            <img class="frame" :src="sel.frame.url" alt="Видео с камеры" draggable="false" />
+            <img class="frame" :src="sel.frame.url" alt="Видео с камеры" draggable="false"
+                 :style="{ opacity: sel.frame.stale ? 0.5 : 1 }" />
             <template v-if="showAi">
               <!-- Thin lines and small labels at any zoom. -->
               <div v-for="p in sel.frame.meta.people" :key="p.id" class="box"
@@ -249,7 +252,11 @@ onUnmounted(() => {
           <button type="button" title="Приблизить. Ещё: Ctrl + колесо мыши, двойной щелчок; приближенную картинку можно двигать мышью"
                   :disabled="zoom >= ZOOM_MAX" @click="zoomStep(1)">+</button>
         </div>
-        <div v-if="sel?.online && sel.frame.meta.light" class="mono"
+        <div v-if="sel?.frame?.stale" class="mono"
+             title="Последний кадр с прошлого просмотра; живое видео подключается"
+             style="position: absolute; left: 16px; top: 44px; padding: 4px 10px; border-radius: 6px; background: rgba(15, 15, 13, 0.78); color: var(--text-2); font-size: 12px">
+          Обновляется…</div>
+        <div v-else-if="sel?.online && sel.frame.meta.light" class="mono"
              title="Связь с магазином медленная: картинка меньше и реже, зато без задержки. Полное качество вернётся само, когда связь позволит."
              style="position: absolute; left: 16px; top: 44px; padding: 4px 10px; border-radius: 6px; background: rgba(15, 15, 13, 0.78); color: var(--warn); font-size: 12px">
           Медленная связь · облегчённое видео</div>

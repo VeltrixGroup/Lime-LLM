@@ -8,22 +8,40 @@
 // Every binary message is acknowledged ({ack: n}, ?flow=1): the server sends
 // no faster than this link carries, so a slow connection gets fewer (and, if
 // need be, lighter) frames instead of a picture that falls further behind.
+//
+// One connection for the whole panel, shared by every page that shows
+// cameras. Leaving those pages closes the socket (no video over a slow link
+// while you read incidents) but keeps the cameras, the last pictures and the
+// feed: coming back shows them at once while the socket reconnects, instead of
+// «Подключаемся…» from zero. Nothing here ever restarts the cameras except
+// start() (the «Перезапустить» buttons, saving a camera) — and the fallback
+// below for a store whose cameras stay stopped.
 import { onUnmounted, reactive, ref } from "vue";
 import { api } from "../api";
 
 const ID_LEN = 12;
+// The store PC starts its cameras by itself a few seconds after it (re)starts.
+// Only if the list stays empty this long does a page start them — a page that
+// opened during those seconds used to restart every camera a second time.
+const AUTOSTART_AFTER_MS = 30000;
+// Going from one camera page to the next (Обзор → Камеры) keeps the socket.
+const STOP_AFTER_MS = 3000;
 
-export function useLive({ autostart = false, withFeed = false } = {}) {
+function createHub() {
   const sessions = ref([]); // [{id, filename, camera_id, running, error, people}]
   const frames = reactive({}); // session id -> { url, meta }
   const feed = ref([]);
   const state = ref("connecting"); // connecting | live | unavailable | idle
+  const users = new Set(); // pages using the connection: {autostart}
   let ws = null;
   let poll = null;
-  let closed = false;
   let retry = null;
+  let running = false;
   let focus = null; // session id of the camera shown large (null: tiles only)
   let hires = false; // zoomed in on it: send it at full resolution
+  let emptySince = null;
+  let lastAutostart = 0;
+  let stopTimer = null;
 
   function sendFocus() {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ focus, hires }));
@@ -45,7 +63,6 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
   async function loadSessions() {
     try {
       const list = (await api("/live/api/sessions")).sessions || [];
-      if (closed) return false;
       sessions.value = list;
       // Drop frames of sessions that no longer exist (restart = new ids).
       const ids = new Set(list.map((s) => s.id));
@@ -55,12 +72,13 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
           delete frames[id];
         }
       }
+      emptySince = list.length ? null : emptySince ?? Date.now();
       // Recover from an earlier failed poll as soon as the server answers.
       if (!list.length) state.value = "idle";
       else state.value = ws && ws.readyState === WebSocket.OPEN ? "live" : "connecting";
       return true;
     } catch (err) {
-      if (!closed) state.value = "unavailable";
+      state.value = "unavailable";
       return false;
     }
   }
@@ -73,53 +91,55 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
     return res;
   }
 
+  function onFrame(sock, ev, counter) {
+    if (typeof ev.data === "string") {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "feed") {
+          // A reconnect resends the server's buffer: skip items we already have.
+          const seen = new Set(feed.value.map((f) => `${f.ts}-${f.seq}`));
+          const fresh = msg.items.filter((f) => !seen.has(`${f.ts}-${f.seq}`)).reverse();
+          if (fresh.length) feed.value = [...fresh, ...feed.value].slice(0, 30);
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+    counter.received += 1;
+    if (sock.readyState === WebSocket.OPEN) sock.send(`{"ack":${counter.received}}`);
+    const buf = ev.data;
+    if (buf.byteLength <= ID_LEN + 4) return;
+    const id = new TextDecoder().decode(buf.slice(0, ID_LEN));
+    const len = new DataView(buf, ID_LEN, 4).getUint32(0);
+    const meta = JSON.parse(new TextDecoder().decode(buf.slice(ID_LEN + 4, ID_LEN + 4 + len)));
+    const blob = new Blob([buf.slice(ID_LEN + 4 + len)], { type: "image/jpeg" });
+    const prev = frames[id];
+    frames[id] = { url: URL.createObjectURL(blob), meta };
+    if (prev) URL.revokeObjectURL(prev.url);
+  }
+
   function connect() {
-    if (closed) return;
+    if (!running) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const sock = new WebSocket(`${proto}://${location.host}/live/api/ws/frames?mode=meta&flow=1`);
     ws = sock;
-    ws.binaryType = "arraybuffer";
-    let received = 0; // binary messages on this socket, for the acks
-    ws.onopen = () => {
-      state.value = "live";
+    sock.binaryType = "arraybuffer";
+    const counter = { received: 0 }; // binary messages on this socket, for the acks
+    sock.onopen = () => {
+      if (sessions.value.length) state.value = "live";
       sendFocus(); // also after a reconnect: the server starts from scratch
     };
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === "string") {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === "feed" && withFeed) {
-            // A reconnect resends the server's buffer: skip items we already have.
-            const seen = new Set(feed.value.map((f) => `${f.ts}-${f.seq}`));
-            const fresh = msg.items.filter((f) => !seen.has(`${f.ts}-${f.seq}`)).reverse();
-            if (fresh.length) feed.value = [...fresh, ...feed.value].slice(0, 30);
-          }
-        } catch { /* ignore */ }
-        return;
-      }
-      received += 1;
-      if (sock.readyState === WebSocket.OPEN) sock.send(`{"ack":${received}}`);
-      const buf = ev.data;
-      if (buf.byteLength <= ID_LEN + 4) return;
-      const id = new TextDecoder().decode(buf.slice(0, ID_LEN));
-      const len = new DataView(buf, ID_LEN, 4).getUint32(0);
-      const meta = JSON.parse(new TextDecoder().decode(buf.slice(ID_LEN + 4, ID_LEN + 4 + len)));
-      const blob = new Blob([buf.slice(ID_LEN + 4 + len)], { type: "image/jpeg" });
-      const prev = frames[id];
-      frames[id] = { url: URL.createObjectURL(blob), meta };
-      if (prev) URL.revokeObjectURL(prev.url);
-    };
-    ws.onclose = () => {
-      if (closed) return;
+    sock.onmessage = (ev) => onFrame(sock, ev, counter);
+    sock.onclose = () => {
+      if (ws !== sock || !running) return; // replaced, or closed on purpose
       retry = setTimeout(connect, 2000);
     };
   }
 
-  // Start the store's cameras when none run (at most once a minute): also
-  // after the server restarted while this page stayed open.
-  let lastAutostart = 0;
+  // Start the store's cameras only when none have run for a while (at most
+  // once a minute), e.g. the server was started without its own autostart.
   async function autostartIfIdle() {
-    if (!autostart || closed || sessions.value.length) return;
+    if (!running || ![...users].some((u) => u.autostart) || sessions.value.length) return;
+    if (emptySince === null || Date.now() - emptySince < AUTOSTART_AFTER_MS) return;
     if (Date.now() - lastAutostart < 60000) return;
     lastAutostart = Date.now();
     try {
@@ -130,23 +150,58 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
   }
 
   async function init() {
+    if (running) return; // already connected for another page
+    running = true;
     // Poll and connect even if the first answer failed (server restarting):
     // the page used to stay "unavailable" for the rest of the day.
-    if (await loadSessions()) await autostartIfIdle();
-    if (closed) return; // left the page while we were waiting
     connect();
     poll = setInterval(async () => {
-      if (await loadSessions()) await autostartIfIdle();
+      if (running && (await loadSessions())) await autostartIfIdle();
     }, 5000);
+    if (await loadSessions()) await autostartIfIdle();
   }
 
-  onUnmounted(() => {
-    closed = true;
+  function stop() {
+    // Last page with cameras left: no more video, but keep what we have —
+    // marked stale, so a picture from minutes ago is never taken for live.
+    running = false;
+    for (const f of Object.values(frames)) f.stale = true;
     clearInterval(poll);
     clearTimeout(retry);
-    if (ws) ws.close();
-    for (const f of Object.values(frames)) URL.revokeObjectURL(f.url);
-  });
+    const sock = ws;
+    ws = null;
+    if (sock) sock.close();
+    focus = null;
+    hires = false;
+  }
 
-  return { sessions, frames, feed, state, init, start, loadSessions, setFocus, setHires };
+  function use(user) {
+    users.add(user);
+    clearTimeout(stopTimer);
+  }
+
+  function release(user) {
+    users.delete(user);
+    if (users.size) return;
+    setFocus(null); // nothing shown large any more: tiles only until stop()
+    setHires(false);
+    stopTimer = setTimeout(stop, STOP_AFTER_MS);
+  }
+
+  return { sessions, frames, feed, state, init, start, loadSessions, setFocus, setHires, use, release };
+}
+
+let hub = null;
+
+export function useLive({ autostart = false } = {}) {
+  if (!hub) hub = createHub();
+  const h = hub;
+  const user = { autostart };
+  h.use(user);
+  onUnmounted(() => h.release(user));
+  return {
+    sessions: h.sessions, frames: h.frames, feed: h.feed, state: h.state,
+    init: h.init, start: h.start, loadSessions: h.loadSessions,
+    setFocus: h.setFocus, setHires: h.setHires,
+  };
 }

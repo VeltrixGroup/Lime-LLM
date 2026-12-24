@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { useRoute } from "vue-router";
 import { api } from "../api";
 import { can, initials, me, setStatus, stores } from "../store";
 import { NAV } from "../router";
@@ -8,7 +8,6 @@ import Icon from "./Icon.vue";
 import Logo from "./Logo.vue";
 
 const route = useRoute();
-const router = useRouter();
 const nav = computed(() => NAV.filter((n) => !n.perm || can(n.perm)));
 const allowed = computed(() => !route.meta.perm || can(route.meta.perm));
 const newIncidents = ref(0);
@@ -68,8 +67,9 @@ async function switchStore(e) {
 
 async function logout() {
   await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-  me.value = null;
-  router.replace("/");
+  // A full reload: the live cameras and camera list are kept in memory between
+  // pages, and the next person to log in on this tab must not see them.
+  window.location.replace("/");
 }
 
 let badgeTimer = null;
