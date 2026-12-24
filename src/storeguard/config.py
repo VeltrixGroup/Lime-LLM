@@ -35,6 +35,11 @@ class DetectorCfg(BaseModel):
     #: A detection must score at least this much to *start* a new track —
     #: the main knob against false people on shelves.
     new_track_conf: float = 0.6
+    #: Score a phone needs to count — lower than ``conf``: seen from above, a
+    #: phone in a cashier's hands often scores 0.25-0.45 (CAM 05, 2026-12-24:
+    #: 7 of 15 found at 0.45, 12 of 15 at 0.25, with no more false hits). A
+    #: phone only counts inside a person's box, so low scores elsewhere don't.
+    phone_conf: float = 0.25
     #: Consecutive processed frames a new track must survive before it is
     #: reported (filters one-frame flickers on clutter).
     min_hits: int = 3
