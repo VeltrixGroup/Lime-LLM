@@ -49,7 +49,14 @@ class Zone:
         size, then a ray-casting point-in-polygon test is applied.
         """
         polygon = [(x * frame_w, y * frame_h) for x, y in self.points_norm]
-        return point_in_polygon(pt_px, polygon)
+        # A person cut off by the edge of the picture (an overhead camera over
+        # a cashier) has the foot of their box exactly on that edge, and a
+        # zone drawn up to the edge never contained it: ray casting puts
+        # points on an edge on either side. Test from half a pixel inside.
+        x, y = pt_px
+        x = min(max(x, 0.5), frame_w - 0.5)
+        y = min(max(y, 0.5), frame_h - 0.5)
+        return point_in_polygon((x, y), polygon)
 
     def pixel_points(self, frame_w: int, frame_h: int) -> list[tuple[int, int]]:
         """Return the polygon vertices in integer pixel coords (for drawing)."""

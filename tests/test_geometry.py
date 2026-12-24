@@ -111,3 +111,15 @@ def test_zones_from_cfg() -> None:
     assert zones[0].contains((10.0, 10.0), 100, 100)
     assert not zones[0].contains((90.0, 90.0), 100, 100)
     assert zones[1].contains((90.0, 90.0), 100, 100)
+
+
+def test_a_person_cut_off_by_the_frame_edge_is_inside_a_zone_drawn_to_that_edge() -> None:
+    """Overhead camera over the register: the cashier's box ends at the bottom
+    of the picture, so its foot point lies exactly on the zone's bottom edge."""
+    w, h = 2688, 1520
+    cashier = Zone("cashier Место кассира 1", [(0.36, 0.55), (0.82, 0.55), (0.82, 1.0), (0.36, 1.0)])
+    foot = (0.55 * w, float(h))  # box bottom clipped to the frame height
+    assert cashier.contains(foot, w, h)
+    right_edge = Zone("checkout Касса 1", [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)])
+    assert right_edge.contains((float(w), 0.4 * h), w, h)
+    assert not cashier.contains((0.2 * w, float(h)), w, h)  # still outside sideways
