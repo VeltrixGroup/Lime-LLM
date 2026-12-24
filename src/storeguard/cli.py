@@ -381,6 +381,9 @@ def _cmd_finetune(args: argparse.Namespace) -> None:
             "[yellow]No GPU: training on CPU can take many hours. "
             "An NVIDIA GPU (--device cuda) is 20-50x faster.[/yellow]"
         )
+    if args.pose:
+        _finetune_pose(args, device)
+        return
     try:
         report = finetune(
             args.dir, base=args.base, epochs=args.epochs, imgsz=args.imgsz, conf=args.conf,
@@ -404,6 +407,116 @@ def _cmd_finetune(args: argparse.Namespace) -> None:
     console.print(f"\nCandidate: {report.candidate}\nVerdict: {verdict}", soft_wrap=True)
 
 
+def _finetune_pose(args: argparse.Namespace, device: str) -> None:
+    from .pose_finetune import NotEnoughFrames, finetune_pose
+
+    try:
+        r = finetune_pose(
+            hard_root=args.dir or None, clips_dir=args.clips or None, base=args.base,
+            teacher=args.teacher, teacher_imgsz=args.teacher_imgsz, max_frames=args.max_frames,
+            epochs=args.epochs, imgsz=args.imgsz, device=device,
+            log=lambda m: console.print(m, soft_wrap=True),
+        )
+    except NotEnoughFrames as exc:
+        console.print(f"[red]Not enough frames:[/red] {exc}")
+        raise SystemExit(1) from None
+    console.print(f"\nExam: {r.val_frames} store frames the new model never trained on, "
+                  f"scored against {r.teacher}")
+    console.print(f"  {'':16}{'current':>10}{'new':>10}")
+    for key, label in (("pose_map", "keypoints mAP"), ("pose_map50", "keypoints @50"), ("box_map50", "people @50")):
+        console.print(f"  {label:16}{r.old[key]:>10.3f}{r.new[key]:>10.3f}")
+    verdict = ("[green]better — switch with `storeguard model use latest`[/green]" if r.better else
+               "[yellow]not better — keep the current model[/yellow]")
+    console.print(f"\nCandidate: {r.candidate}\nVerdict: {verdict}", soft_wrap=True)
+
+
+def _cmd_behavior(args: argparse.Namespace) -> None:
+    """Handler for ``storeguard behavior dataset|train|status|use|rollback|label``."""
+    from . import behavior as bh
+
+    log = lambda m: console.print(m, soft_wrap=True)  # noqa: E731
+    if args.action == "dataset":
+        from . import behavior_data as bd
+        from .config import DetectorCfg, load_config
+        from .detector import PersonTracker
+
+        base = load_config(args.config).detector if args.config else DetectorCfg()
+        cfg = base.model_copy(update={"device": args.device, "own_process": "off", "optimize": "off"})
+        tracker = PersonTracker(cfg)
+        if not getattr(tracker, "has_pose", False):
+            console.print("[red]The people model gives no keypoints — set detector.pose_model.[/red]")
+            raise SystemExit(1)
+        stats = bd.extract(tracker, days=args.days, limit=args.limit, log=log)
+        console.print(f"[green]Done:[/green] {stats['done']} clips → {stats['windows']} windows "
+                      f"({stats['staged']} staged); {stats['cached']} were already done.")
+        if stats["no_shelf_zone"]:
+            console.print(f"[yellow]{stats['no_shelf_zone']} incident clips are from cameras without a "
+                          "«shelf…» zone — draw shelf zones in the panel, then run this again.[/yellow]")
+        return
+    if args.action == "train":
+        from . import behavior_data as bd
+
+        log("Labelled windows (clips the panel keeps, staged clips, live cameras):")
+        exs = bd.examples(log=log)
+        kinds = ("lstm", "xgb") if args.model == "both" else (args.model,)
+        try:
+            r = bh.train(exs, kinds=kinds, epochs=args.epochs, min_positives=args.min_thefts, log=log)
+        except bh.NotEnoughExamples as exc:
+            console.print(f"[red]Not enough examples yet:[/red] {exc}")
+            raise SystemExit(1) from None
+        console.print(f"\nExam: {r.val['windows']} windows ({r.val['thefts']} thefts) never trained on")
+        console.print(f"  {'':10}{'precision':>10}{'recall':>10}{'F1':>8}{'false':>8}{'missed':>8}")
+        for name, s in [("rule", r.rule), *r.models.items()]:
+            console.print(f"  {name:10}{s['precision']:>10.3f}{s['recall']:>10.3f}{s['f1']:>8.3f}"
+                          f"{s['fp']:>8}{s['fn']:>8}")
+        verdict = (f"[green]{r.kind} beats the rule — switch with `storeguard behavior use latest`[/green]"
+                   if r.better else "[yellow]not better than the rule yet — keep it; label more[/yellow]")
+        console.print(f"\nCandidate: {r.candidate}\nVerdict: {verdict}", soft_wrap=True)
+        return
+    if args.action == "label":
+        from datetime import datetime
+
+        from . import behavior_data as bd
+
+        if not (args.camera and args.start and args.end and (args.theft or args.normal)):
+            console.print("[red]label needs --camera, --from, --to and --theft or --normal[/red]")
+            raise SystemExit(2)
+        start, end = datetime.fromisoformat(args.start), datetime.fromisoformat(args.end)
+        if end <= start:
+            console.print("[red]--to must be after --from[/red]")
+            raise SystemExit(1)
+        bd.add_staged(args.camera, start, end, int(args.theft))
+        console.print(f"Saved: windows of «{args.camera}» {start:%Y-%m-%d %H:%M:%S}–{end:%H:%M:%S} = "
+                      f"{'theft' if args.theft else 'normal'}.")
+        return
+    try:
+        if args.action == "use":
+            target = args.weights
+            if target in (None, "latest"):
+                ok = [c for c in bh.candidates() if c.get("better") or args.force]
+                if not ok:
+                    raise bh.SwitchError("no candidate beat the rule yet")
+                target = ok[0]["candidate"]
+            bh.use(target, force=args.force)
+            console.print(f"[green]Shelf behaviour now uses {target}.[/green]", soft_wrap=True)
+        elif args.action == "rollback":
+            bh.rollback()
+            console.print("[green]Switched back.[/green]")
+    except bh.SwitchError as exc:
+        console.print(f"[red]Not switched:[/red] {exc}")
+        raise SystemExit(1) from None
+    cur = bh.active()
+    console.print(f"Shelf behaviour uses: [bold]{cur['weights'] if cur else 'the rule (hand from shelf onto the body)'}[/bold]",
+                  soft_wrap=True)
+    for c in bh.candidates()[:5] if args.action == "status" else []:
+        best = c["models"][c["kind"]]
+        console.print(f"  {c['candidate']}  F1 {best['f1']:.3f} vs rule {c['rule']['f1']:.3f} on "
+                      f"{c['val']['windows']} windows  {'[green]better[/green]' if c['better'] else '[yellow]not better[/yellow]'}",
+                      soft_wrap=True)
+    if args.action in ("use", "rollback"):
+        console.print("Restart the app to apply it (store PC: sudo systemctl restart storeguard).")
+
+
 def _cmd_model(args: argparse.Namespace) -> None:
     """Handler for ``storeguard model status|use|rollback``."""
     from . import person_model as pm
@@ -425,7 +538,8 @@ def _cmd_model(args: argparse.Namespace) -> None:
         console.print("\nCandidates (newest first):")
         for c in cands:
             o, n = c["old"], c["new"]
-            score = (f"F1 {o.get('f1', 0):.3f} -> {n.get('f1', 0):.3f} on {c['val_frames']} exam frames"
+            metric, key = ("keypoint mAP", "pose_map") if c.get("kind") == "pose" else ("F1", "f1")
+            score = (f"{metric} {o.get(key, 0):.3f} -> {n.get(key, 0):.3f} on {c['val_frames']} exam frames"
                      if c["has_report"] else "no exam report")
             mark = "[green]better[/green]" if c["better"] else "[yellow]not better[/yellow]"
             console.print(f"  {c['weights']}  {score}  {mark}", soft_wrap=True)
@@ -448,7 +562,7 @@ def _cmd_model(args: argparse.Namespace) -> None:
         console.print(f"[red]Not switched:[/red] {exc}")
         raise SystemExit(1) from None
     show_active()
-    console.print("Restart the app to apply it: .\\make.ps1 bg-stop, then .\\make.ps1 bg-start")
+    console.print("Restart the app to apply it (store PC: sudo systemctl restart storeguard).")
 
 
 def _cmd_make_dataset(args: argparse.Namespace) -> None:
@@ -786,7 +900,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="auto", help='"auto" | "cpu" | "cuda" | "mps"')
     p.add_argument("--min-train", type=int, default=100, help="refuse to train with fewer approved frames")
     p.add_argument("--min-val", type=int, default=20, help="refuse with fewer exam frames")
+    p.add_argument("--pose", action="store_true",
+                   help="train the pose model (keypoints) instead, labelled by a larger pose model")
+    p.add_argument("--clips", default="data/events", help="with --pose: incident clips to take frames from")
+    p.add_argument("--teacher", default="yolo26x-pose.pt", help="with --pose: the large model that labels frames")
+    p.add_argument("--teacher-imgsz", type=int, default=1280, help="with --pose: the teacher's image size")
+    p.add_argument("--max-frames", type=int, default=6000, help="with --pose: frames to label")
     p.set_defaults(func=_cmd_finetune)
+
+    p = sub.add_parser(
+        "behavior",
+        help="shelf behaviour model (keypoints at shelf zones): dataset / train / status / use / rollback / label",
+    )
+    p.add_argument("action", choices=["dataset", "train", "status", "use", "rollback", "label"])
+    p.add_argument("weights", nargs="?", help='for "use": a candidate, or "latest" (default)')
+    p.add_argument("--config", default=None, help="dataset: detector settings from this YAML")
+    p.add_argument("--device", default="auto", help='dataset: "auto" | "cpu" | "cuda" | "mps"')
+    p.add_argument("--days", type=int, default=None, help="dataset: only incidents of the last N days")
+    p.add_argument("--limit", type=int, default=None, help="dataset: process at most N new clips")
+    p.add_argument("--model", choices=["both", "lstm", "xgb"], default="both", help="train: which models")
+    p.add_argument("--epochs", type=int, default=40, help="train: LSTM passes over the data")
+    p.add_argument("--min-thefts", type=int, default=20, help="train: refuse with fewer labelled thefts")
+    p.add_argument("--camera", help="label: camera name as in the panel")
+    p.add_argument("--from", dest="start", help='label: start, e.g. "2026-12-24 14:05:00"')
+    p.add_argument("--to", dest="end", help="label: end")
+    kind = p.add_mutually_exclusive_group()
+    kind.add_argument("--theft", action="store_true", help="label: these windows are a (staged) theft")
+    kind.add_argument("--normal", action="store_true", help="label: these windows are normal shopping")
+    p.add_argument("--force", action="store_true", help="use: switch even if it did not beat the rule")
+    p.set_defaults(func=_cmd_behavior)
 
     p = sub.add_parser(
         "model",

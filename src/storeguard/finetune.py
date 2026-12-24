@@ -163,6 +163,10 @@ def train_yolo(base: str, data_yaml: Path, *, epochs: int, imgsz: int, device: s
         single_cls=True,
         # Small data: keep what COCO taught the backbone, adapt the rest gently.
         freeze=10, optimizer="AdamW", lr0=0.0005, cos_lr=True, patience=15,
+        # Ultralytics warms biases up from lr 0.1 — meant for SGD from scratch;
+        # with AdamW on a trained model it wrecks the head in the first epochs
+        # (keypoint mAP 0.45 -> 0.00 on the store's frames).
+        warmup_bias_lr=0.0,
         workers=2, project=str(Path(project).resolve()), name=name, exist_ok=True,  # absolute: ultralytics prefixes relative ones
         plots=False, verbose=False,
     )

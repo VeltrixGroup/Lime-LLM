@@ -298,7 +298,7 @@ class CameraIdentities:
             if feat is not None and loc.seen <= self.provisional_frames:
                 loc.samples.append(feat)
             self.registry.observe(loc.gid, feat, ts)
-            out.append(Track(track_id=loc.gid, box=t.box, conf=t.conf))
+            out.append(Track(track_id=loc.gid, box=t.box, conf=t.conf, keypoints=t.keypoints))
         self._forget(ts)
         return out
 

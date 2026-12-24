@@ -49,7 +49,8 @@ class DirectCloud:
                 "cameras": [
                     {
                         "id": c.id, "name": c.name, "source": c.source,
-                        "process_every": c.process_every, "enabled": c.enabled,
+                        "process_every": c.process_every, "analysis_fps": c.analysis_fps,
+                        "stream": c.stream or "main", "enabled": c.enabled,
                         "zones": [{"name": z.name, "points": z.points} for z in c.zones],
                     }
                     for c in cams

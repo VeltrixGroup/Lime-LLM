@@ -243,7 +243,9 @@ class _DetectionEngine:
 
     def _swap(self, path) -> None:
         try:
-            model = YOLO(str(path), task="detect")
+            from storeguard.optimize import task_of
+
+            model = YOLO(str(path), task=task_of(path))
         except Exception as exc:  # noqa: BLE001 - keep the PyTorch model
             _console.print(f"[yellow]Could not load {path} ({exc}); staying on PyTorch.[/yellow]")
             return
@@ -252,7 +254,10 @@ class _DetectionEngine:
         _console.print(f"[green]Detector now runs on TensorRT ({path.name}).[/green]")
 
     def detect(self, frame: np.ndarray, classes: tuple[int, ...], conf: float) -> np.ndarray:
-        """Return an ``(N, 6)`` array ``[x1, y1, x2, y2, score, cls]`` in pixels."""
+        """Return an ``(N, 6)`` array ``[x1, y1, x2, y2, score, cls]`` in pixels.
+
+        A pose model adds 51 columns: 17 keypoints as ``x, y, score`` (pixels).
+        """
         small, sx, sy = _fit(frame, self.imgsz)
         if self._worker is not None:
             dets = self._detect_in_worker(small, classes, conf)
@@ -262,6 +267,9 @@ class _DetectionEngine:
             dets = dets.copy()
             dets[:, [0, 2]] *= sx
             dets[:, [1, 3]] *= sy
+            if dets.shape[1] > 6:  # keypoints: x, y, score per point
+                dets[:, 6::3] *= sx
+                dets[:, 7::3] *= sy
         return dets
 
     def _predict(self, frames: list[np.ndarray], classes: tuple[int, ...], conf: float):
@@ -338,8 +346,20 @@ class _DetectionEngine:
                 if boxes is None or len(boxes) == 0:
                     out[i] = np.zeros((0, 6), dtype=np.float32)
                 else:
-                    out[i] = boxes.data.cpu().numpy().astype(np.float32)[:, :6]
+                    out[i] = _with_keypoints(boxes.data.cpu().numpy().astype(np.float32)[:, :6], res)
         return out, model_ms / 1000.0  # type: ignore[return-value]
+
+
+def _with_keypoints(dets: np.ndarray, res: Any) -> np.ndarray:
+    """Append a pose model's keypoints to its boxes: ``(N, 6 + 17*3)``."""
+    kp = getattr(res, "keypoints", None)
+    data = getattr(kp, "data", None)
+    if data is None or len(data) != len(dets):
+        return dets
+    pts = data.cpu().numpy().astype(np.float32)
+    if pts.ndim != 3 or pts.shape[2] != 3:  # (N, 17, 3): x, y, score
+        return dets
+    return np.concatenate([dets, pts.reshape(len(dets), -1)], axis=1)
 
 
 class _WorkerGone(RuntimeError):
@@ -760,11 +780,16 @@ class PersonTracker:
         self.weights = resolve_model(cfg.model, self.device)
         from storeguard.person_model import resolve as resolve_person_model
 
-        self.person_weights = resolve_person_model(cfg.person_model) or self.weights
+        self.person_weights = _people_weights(
+            resolve_person_model(cfg.person_model), cfg.pose_model, self.weights
+        )
+        #: People come with 17 body keypoints (a pose model).
+        self.has_pose = _is_pose(self.person_weights)
         self.half = self.device.startswith("cuda")
         _log_device_once(self.device, self.person_weights)
         if self.person_weights != self.weights:
-            _console.print(f"[green]People: trained model {self.person_weights}[/green]")
+            what = "pose model" if self.has_pose else "trained model"
+            _console.print(f"[green]People: {what} {self.person_weights}[/green]")
         self._engine = _get_engine(
             self.person_weights, self.device, cfg.imgsz, cfg.optimize, cfg.own_process
         )
@@ -845,7 +870,8 @@ class PersonTracker:
 
     def _advance(self, dets: np.ndarray, frame: np.ndarray, now: float) -> list[Track]:
         self._frame_no += 1
-        boxes = Boxes(dets, frame.shape[:2])
+        kps = dets[:, 6:].reshape(len(dets), -1, 3) if dets.shape[1] > 6 else None
+        boxes = Boxes(dets[:, :6], frame.shape[:2])
         with _TRACK_LOCK:
             out = self._tracker.update(boxes, frame)
 
@@ -858,7 +884,10 @@ class PersonTracker:
             live = live or not info.suppressed
             if info.suppressed or info.hits < max(1, self.cfg.min_hits):
                 continue
-            tracks.append(Track(track_id=int(tid), box=box, conf=score))
+            # ByteTrack's last column is the index of the detection it matched.
+            idx = int(row[7]) if kps is not None and len(row) > 7 else -1
+            points = kps[idx].copy() if 0 <= idx < len(kps) else None
+            tracks.append(Track(track_id=int(tid), box=box, conf=score, keypoints=points))
         self._forget_old()
         self.saw_someone = live or self._fresh_detection(dets)
         return tracks
@@ -945,6 +974,31 @@ class PersonTracker:
         horizon = self._frame_no - max(1, self.cfg.track_buffer) - 1
         for tid in [t for t, i in self._info.items() if i.last_frame < horizon]:
             del self._info[tid]
+
+
+def _is_pose(weights: str | None) -> bool:
+    from storeguard.optimize import task_of
+
+    return bool(weights) and task_of(weights) == "pose"
+
+
+def _people_weights(trained: str | None, pose_model: str, general: str) -> str:
+    """Which model finds people: a trained pose model, the pose model, a trained box model, the general one.
+
+    The shelf behaviour check needs keypoints, so with a pose model set a
+    trained *box-only* model is passed over (``storeguard finetune --pose``
+    trains a pose one from the same reviewed frames).
+    """
+    if trained and _is_pose(trained):
+        return trained
+    if pose_model:
+        if trained:
+            _console.print(
+                f"[yellow]People: {pose_model} (keypoints for the shelf check) instead of the trained "
+                f"box-only model {trained}; train a pose one with `storeguard finetune --pose`.[/yellow]"
+            )
+        return pose_model
+    return trained or general
 
 
 def _reid_threads() -> int:

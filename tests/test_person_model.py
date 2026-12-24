@@ -88,12 +88,22 @@ def test_tracker_uses_candidate_for_people_and_original_for_phones(tmp_path, mon
     made = []
     monkeypatch.setattr(detector, "_get_engine", lambda w, *a: made.append(w) or _FakeEngine(w))
     cand = _candidate(tmp_path, "20261201-0100", True)
-    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", person_model=str(cand), device="cpu"))
+    # Boxes only (no pose model): the trained candidate finds people.
+    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", person_model=str(cand), pose_model="",
+                                            device="cpu"))
     assert made == [str(cand)]                        # only the person model at start
     tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
     assert made == [str(cand), "yolo26s.pt"]          # phones: the original, loaded on demand
 
     made.clear()
-    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", person_model="", device="cpu"))
+    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", person_model="", pose_model="", device="cpu"))
     tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
     assert made == ["yolo26s.pt"]                     # nothing switched: one model for both
+
+    # With the pose model (the default) a box-only candidate gives no keypoints for
+    # the shelf check, so the pose model finds people; phones still the original.
+    made.clear()
+    tr = detector.PersonTracker(DetectorCfg(model="yolo26s.pt", person_model=str(cand), device="cpu"))
+    assert made == ["yolo26s-pose.pt"] and tr.has_pose
+    tr.detect_phones(np.zeros((10, 10, 3), np.uint8))
+    assert made == ["yolo26s-pose.pt", "yolo26s.pt"]

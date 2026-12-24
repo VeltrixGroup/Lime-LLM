@@ -90,6 +90,37 @@ def camera_ip(source: str) -> str:
         return ""
 
 
+# Main stream path -> the camera's second ("sub") stream. Hikvision: /ch1/main/
+# -> /ch1/sub/, /Streaming/Channels/101 -> 102 (and NVR channel 1201 -> 1202);
+# Dahua-style links: subtype=0 -> subtype=1.
+_TO_SUB = (
+    (re.compile(r"(/ch\d+/)main(/)", re.I), r"\g<1>sub\g<2>"),
+    (re.compile(r"(/Streaming/Channels/\d*?)01(?=$|[/?])", re.I), r"\g<1>02"),
+    (re.compile(r"(/Streaming/Channels/)1(?=$|[/?])", re.I), r"\g<1>2"),
+    (re.compile(r"([?&]subtype=)0\b", re.I), r"\g<1>1"),
+)
+_IS_SUB = re.compile(r"/ch\d+/sub/|/Streaming/Channels/(\d*02|2)(?=$|[/?])|[?&]subtype=1\b", re.I)
+
+
+class NoSubStream(ValueError):
+    """The sub stream's path can't be worked out from this stream path."""
+
+
+def sub_stream_path(path: str) -> str | None:
+    """The second (smaller) stream of the camera behind ``path``; ``None`` if unknown.
+
+    A path that already is a sub stream comes back unchanged.
+    """
+    p = normalize_stream_path(path)
+    if _IS_SUB.search(p):
+        return p
+    for rx, rep in _TO_SUB:
+        new, n = rx.subn(rep, p, count=1)
+        if n:
+            return new
+    return None
+
+
 def rtsp_source(ip: str, port: int, path: str, username: str = "", password: str = "") -> str:
     """``rtsp://user:pass@ip:port/path`` with the login URL-encoded."""
     auth = f"{quote(username, safe='')}:{quote(password, safe='')}@" if username else ""
@@ -115,21 +146,24 @@ def build_camera_source(
     stream_path: str = "",
     username: str = "",
     password: str = "",
+    stream: str = "main",
 ) -> str:
     """RTSP URL of a Hikvision-style camera: its IP plus port, path and login.
 
     Each of port, stream path and login is this camera's own if given, else
     the tenant's saved :class:`CameraDefaults` (or Hikvision's out-of-the-box
     values if the tenant never set any) — so "add camera" can take just an IP.
+    ``stream="sub"`` switches the path to the camera's second stream
+    (:func:`sub_stream_path`); raises :class:`NoSubStream` if that's unknown.
     """
     user, pw = camera_login(username, password, defaults)
-    return rtsp_source(
-        ip,
-        port or (defaults.port if defaults else 554),
-        stream_path.strip() or (defaults.stream_path if defaults else ""),
-        user,
-        pw,
-    )
+    path = stream_path.strip() or (defaults.stream_path if defaults else "")
+    if stream == "sub":
+        sub = sub_stream_path(path)
+        if sub is None:
+            raise NoSubStream(path)
+        path = sub
+    return rtsp_source(ip, port or (defaults.port if defaults else 554), path, user, pw)
 
 
 def with_login(source: str, username: str, password: str) -> str:
@@ -373,6 +407,8 @@ class CameraIn(_CameraConnection):
 
     name: str = Field(default="", max_length=120)
     process_every: int = Field(default=1, ge=1, le=100)
+    #: Frames a second to analyse; empty = the store's default.
+    analysis_fps: int | None = Field(default=None, ge=1, le=30)
     enabled: bool = True
     zones: list[ZoneIn] = Field(default_factory=list)
 
@@ -418,6 +454,8 @@ class CameraUpdate(_CameraConnection):
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
     process_every: int | None = Field(default=None, ge=1, le=100)
+    #: Sent as null: back to the store's default rate.
+    analysis_fps: int | None = Field(default=None, ge=1, le=30)
     enabled: bool | None = None
 
 
@@ -443,6 +481,8 @@ class CameraOut(BaseModel):
     onvif_port: int | None = None
     stream: str = "main"
     process_every: int
+    #: Frames a second analysed; None = the store's default.
+    analysis_fps: int | None = None
     enabled: bool
     zones: list[ZoneOut]
 

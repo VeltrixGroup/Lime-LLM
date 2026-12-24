@@ -85,6 +85,12 @@ class DetectorCfg(BaseModel):
     #: ``storeguard model use`` (models/person_model.json), if any; ``""``:
     #: always :attr:`model`. Phones are always detected with :attr:`model`.
     person_model: str = "auto"
+    #: Pose model for people: one pass gives each person's box *and* 17 body
+    #: keypoints (wrists, elbows, hips...), which the shelf behaviour check
+    #: (:mod:`storeguard.behavior`) reads. A trained pose candidate switched on
+    #: with ``storeguard model use`` takes its place. ``""``: boxes only, from
+    #: :attr:`person_model` / :attr:`model` as before.
+    pose_model: str = "yolo26s-pose.pt"
 
 
 class ActionCfg(BaseModel):
