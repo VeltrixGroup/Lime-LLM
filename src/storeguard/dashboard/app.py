@@ -30,6 +30,13 @@ from storeguard.config import ActionCfg, DetectorCfg
 from storeguard.dashboard.alerting import DashboardAlertSink, build_cloud_client, delivery_loop
 from storeguard.dashboard.context import StoreContext
 from storeguard.dashboard.load import LoadMonitor, one_line, write_report
+from storeguard.dashboard.live_flow import (
+    LIGHT_TILE_GAP,
+    LIGHT_WIDTH,
+    LIGHT_ZOOM_WIDTH,
+    LinkPacer,
+    lighter_jpeg,
+)
 from storeguard.dashboard.pipeline import DetectionSession, SessionStats
 from storeguard.geometry import Zone
 from storeguard.reid import IdentityRegistry
@@ -894,6 +901,9 @@ def create_app(
         # Which frames this viewer needs: raw + metadata, or the annotated JPEG.
         viewer_attr = "meta_viewers" if meta_mode else "jpeg_viewers"
         feed_seq: dict[str, int] = {}
+        # ?flow=1: the page acknowledges every frame, and we send no faster
+        # than its link carries (storeguard.dashboard.live_flow).
+        pacer = LinkPacer() if meta_mode and ws.query_params.get("flow") == "1" else None
 
         def _count(session, delta: int) -> None:
             setattr(session, viewer_attr, max(0, getattr(session, viewer_attr, 0) + delta))
@@ -914,6 +924,12 @@ def create_app(
                     try:
                         data = json.loads(text)
                     except ValueError:
+                        continue
+                    if isinstance(data, dict) and "ack" in data and pacer is not None:
+                        try:
+                            pacer.on_ack(int(data["ack"]))
+                        except (TypeError, ValueError):
+                            pass
                         continue
                     if isinstance(data, dict) and "focus" in data:
                         value = data["focus"]
@@ -944,6 +960,15 @@ def create_app(
                     if session.id not in live_ids:
                         counted.discard(session)
                         _count(session, -1)
+                if pacer is not None:
+                    pacer.tick(now)
+                light = pacer is not None and pacer.light
+                tile_gap = LIGHT_TILE_GAP if light else 1.0 / _TILE_FPS
+                if pacer is not None and focus["known"]:
+                    # The big picture first, then the tiles that waited longest.
+                    sessions = sorted(
+                        sessions, key=lambda x: (x.id != focus["id"], sent_at.get(x.id, -1e9))
+                    )
                 if meta_mode:
                     contexts = {id(x.context): x.context for x in sessions if x.context is not None}
                     for ctx in contexts.values():
@@ -956,7 +981,8 @@ def create_app(
                         # A camera shown as a small tile gets a few frames a
                         # second; the one shown large gets every frame.
                         is_tile = focus["known"] and session.id != focus["id"]
-                        if is_tile and now - sent_at.get(session.id, -1e9) < 1.0 / _TILE_FPS:
+                        focused = focus["known"] and session.id == focus["id"]
+                        if is_tile and now - sent_at.get(session.id, -1e9) < tile_gap:
                             continue
                         # ...and a thumbnail is all a tile needs.
                         peek_thumb = getattr(session, "peek_thumb", None) if is_tile else None
@@ -964,24 +990,45 @@ def create_app(
                             res = peek_thumb(thumb_sent.get(session.id, 0))
                             if res is None:
                                 continue
-                            jpeg, meta, thumb_sent[session.id] = res
+                            jpeg, meta, thumb_seq = res
+                            if pacer is not None and not pacer.tile_room(len(jpeg)):
+                                continue
+                            thumb_sent[session.id] = thumb_seq
+                            big = False
                         else:
                             res = session.peek_meta(last_sent.get(session.id, 0))
                             if res is None:
                                 continue
                             jpeg, meta, seq = res
+                            big = not is_tile
+                            if pacer is not None:
+                                if focused:
+                                    pacer.frame_ready(session.id, seq)
+                                if not (pacer.big_room() if big else pacer.tile_room(len(jpeg))):
+                                    continue  # the link is busy: a newer frame next time
                             last_sent[session.id] = seq
                             # Zoomed in: the camera's own resolution instead
                             # of the 960 px live picture (the boxes come from
                             # the analysed frame, a moment older - unnoticeable).
                             full_jpeg = getattr(session, "full_jpeg", None)
-                            if focus["hires"] and session.id == focus["id"] and full_jpeg:
+                            if focus["hires"] and focused and full_jpeg:
                                 jpeg = await asyncio.to_thread(full_jpeg) or jpeg
+                                if light:
+                                    jpeg = await asyncio.to_thread(lighter_jpeg, jpeg, LIGHT_ZOOM_WIDTH)
+                            elif light and big:
+                                jpeg = await asyncio.to_thread(lighter_jpeg, jpeg, LIGHT_WIDTH)
+                            if light and big:
+                                meta = {**meta, "light": True}  # the page says why
+                            if pacer is not None and focused:
+                                pacer.delivered()
                         sent_at[session.id] = now
                         blob = json.dumps(meta).encode("utf-8")
-                        await ws.send_bytes(
+                        payload = (
                             session.id.encode("ascii") + struct.pack(">I", len(blob)) + blob + jpeg
                         )
+                        await ws.send_bytes(payload)
+                        if pacer is not None:
+                            pacer.on_send(len(payload), big)
                         sent_any = True
                         continue
                     result = session.peek_jpeg(last_sent.get(session.id, 0))

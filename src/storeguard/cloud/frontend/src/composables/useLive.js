@@ -5,6 +5,9 @@
 // one comes at full rate, the small tiles at a couple of frames a second.
 // While the viewer zooms into it ({hires: true}) it comes at the camera's own
 // resolution instead of the 960 px live picture.
+// Every binary message is acknowledged ({ack: n}, ?flow=1): the server sends
+// no faster than this link carries, so a slow connection gets fewer (and, if
+// need be, lighter) frames instead of a picture that falls further behind.
 import { onUnmounted, reactive, ref } from "vue";
 import { api } from "../api";
 
@@ -73,8 +76,10 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
   function connect() {
     if (closed) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/live/api/ws/frames?mode=meta`);
+    const sock = new WebSocket(`${proto}://${location.host}/live/api/ws/frames?mode=meta&flow=1`);
+    ws = sock;
     ws.binaryType = "arraybuffer";
+    let received = 0; // binary messages on this socket, for the acks
     ws.onopen = () => {
       state.value = "live";
       sendFocus(); // also after a reconnect: the server starts from scratch
@@ -92,6 +97,8 @@ export function useLive({ autostart = false, withFeed = false } = {}) {
         } catch { /* ignore */ }
         return;
       }
+      received += 1;
+      if (sock.readyState === WebSocket.OPEN) sock.send(`{"ack":${received}}`);
       const buf = ev.data;
       if (buf.byteLength <= ID_LEN + 4) return;
       const id = new TextDecoder().decode(buf.slice(0, ID_LEN));

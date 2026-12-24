@@ -249,6 +249,10 @@ onUnmounted(() => {
           <button type="button" title="Приблизить. Ещё: Ctrl + колесо мыши, двойной щелчок; приближенную картинку можно двигать мышью"
                   :disabled="zoom >= ZOOM_MAX" @click="zoomStep(1)">+</button>
         </div>
+        <div v-if="sel?.online && sel.frame.meta.light" class="mono"
+             title="Связь с магазином медленная: картинка меньше и реже, зато без задержки. Полное качество вернётся само, когда связь позволит."
+             style="position: absolute; left: 16px; top: 44px; padding: 4px 10px; border-radius: 6px; background: rgba(15, 15, 13, 0.78); color: var(--warn); font-size: 12px">
+          Медленная связь · облегчённое видео</div>
         <div v-if="sel?.rec" style="position: absolute; left: 16px; bottom: 16px; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 8px; background: var(--alert); color: var(--bg); font-weight: 700; font-size: 13px">
           <span class="dot blink" style="background: var(--bg)"></span>Идёт запись клипа → Telegram</div>
       </div>
