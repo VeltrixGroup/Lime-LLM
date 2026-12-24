@@ -66,6 +66,11 @@ def _gpu_tag() -> str:
         return "gpu"
 
 
+def task_of(weights: str | Path) -> str:
+    """``"pose"`` for a pose model (``yolo26s-pose.pt``, ``pose-<stamp>.pt``, its engine), else ``"detect"``."""
+    return "pose" if "pose" in Path(weights).name.lower() else "detect"
+
+
 def cached_path(weights: str, device: str, imgsz: int) -> Path | None:
     """Where the optimised model for these settings lives (may not exist yet)."""
     fmt = target_format(device)
@@ -156,7 +161,7 @@ def _check(path: Path, device: str, imgsz: int) -> None:
     """Load the exported model and run it once on a blank frame."""
     from ultralytics import YOLO
 
-    model = YOLO(str(path), task="detect")
+    model = YOLO(str(path), task=task_of(path))
     frame = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
     model.predict([frame, frame], imgsz=imgsz, device=device, verbose=False)
 
@@ -230,7 +235,7 @@ def benchmark(weights: str, device: str, imgsz: int, batch: int = 1, rounds: int
     """Frames per second of ``weights`` on ``device`` (synthetic frames)."""
     from ultralytics import YOLO
 
-    model = YOLO(weights, task="detect")
+    model = YOLO(weights, task=task_of(weights))
     rng = np.random.default_rng(0)
     frames = [rng.integers(0, 255, (720, 1280, 3), dtype=np.uint8) for _ in range(batch)]
     extra = {"quantize": "fp16"} if device.startswith("cuda") else {}

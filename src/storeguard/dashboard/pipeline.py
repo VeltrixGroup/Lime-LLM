@@ -202,7 +202,8 @@ def _scaled(count: int, rate: float) -> int:
 
 
 def build_action_scenarios(
-    camera: str, zones: list[Zone], action: ActionCfg | None, rate: float = 1.0
+    camera: str, zones: list[Zone], action: ActionCfg | None, rate: float = 1.0,
+    *, pose: bool = False, camera_id: str | None = None,
 ) -> list:
     """``pocket`` / ``take_cash`` scenarios for one live camera, if a model exists.
 
@@ -220,19 +221,31 @@ def build_action_scenarios(
     counted in analysed frames, so they shrink with it and a clip still covers
     the same stretch of time the model was trained on.
 
-    Returns ``[]`` when ``models/action.pt`` (``action.weights``) is missing;
-    the model itself is loaded once per process and shared by all cameras.
+    With ``pose`` (the detector gives body keypoints) ``pocket`` comes from
+    the shelf behaviour check instead (:mod:`storeguard.behavior`): hands at
+    the ``shelf*`` zones, no ``models/action.pt`` needed — but only on cameras
+    with a shelf zone.
+
+    Otherwise returns ``[]`` when ``models/action.pt`` (``action.weights``) is
+    missing; the model is loaded once per process and shared by all cameras.
     """
-    if action is None:
-        return []
     has_shelf = any(z.name.lower().startswith("shelf") for z in zones)
     has_register = any(z.name.lower().startswith("register") for z in zones)
     want_pocket = has_shelf or not zones
-    if not (want_pocket or has_register):
-        return []
+    scenarios: list = []
+    if pose and has_shelf:
+        from storeguard.behavior import ShelfBehaviorScenario, shared_log
+
+        scenarios.append(ShelfBehaviorScenario(
+            camera, zones, camera_id=camera_id, log=shared_log(),
+            score_every=_scaled(ShelfBehaviorScenario.score_every, rate),
+        ))
+        want_pocket = False
+    if action is None or not (want_pocket or has_register):
+        return scenarios
     model = get_action_model(action.weights)
     if model is None:
-        return []
+        return scenarios
 
     from storeguard.actions.clipbuffer import ClipBuffer
     from storeguard.scenarios.cashier import CashierScenario
@@ -246,7 +259,6 @@ def build_action_scenarios(
         )
 
     classify_every = _scaled(_ACTION_CLASSIFY_EVERY, rate)
-    scenarios: list = []
     if want_pocket:
         scenarios.append(
             PocketScenario(
@@ -1004,7 +1016,8 @@ class DetectionSession:
                 self._registry, encoder.encode if encoder is not None else None
             )
             self._action_scenarios = build_action_scenarios(
-                self.filename, self._zones, self._action_cfg, self._rate
+                self.filename, self._zones, self._action_cfg, self._rate,
+                pose=bool(getattr(self._tracker, "has_pose", False)), camera_id=self.camera_id,
             )
             # Idle skipping needs a tracker that can account for skipped
             # frames; files are always analysed frame by frame.

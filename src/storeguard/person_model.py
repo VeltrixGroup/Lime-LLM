@@ -61,13 +61,20 @@ def resolve(value: str, pointer: Path = POINTER) -> str | None:
 
 
 def candidates(folder: Path = CANDIDATES) -> list[dict]:
-    """Every candidate with its exam report, newest first."""
+    """Every candidate with its exam report, newest first.
+
+    ``person-*.pt``: boxes only (``storeguard finetune``); ``pose-*.pt``: boxes
+    and body keypoints (``storeguard finetune --pose``) — ``kind`` says which.
+    """
     out = []
-    for pt in sorted(Path(folder).glob("person-*.pt"), reverse=True):
+    pts = list(Path(folder).glob("person-*.pt")) + list(Path(folder).glob("pose-*.pt"))
+    for pt in sorted(pts, key=lambda p: (p.stem.split("-", 1)[1], p.stem), reverse=True):
         rep = _read(pt.with_suffix(".json")) or {}
+        kind = "pose" if pt.stem.startswith("pose-") else "person"
         out.append({
             "weights": pt.as_posix(),
-            "stamp": rep.get("stamp") or pt.stem.removeprefix("person-"),
+            "kind": kind,
+            "stamp": rep.get("stamp") or pt.stem.split("-", 1)[1],
             "base": rep.get("base"),
             "better": bool(rep.get("better")),
             "old": rep.get("old") or {},

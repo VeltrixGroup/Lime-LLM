@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 @dataclass
@@ -12,6 +16,9 @@ class Track:
     track_id: int
     box: tuple[float, float, float, float]  # x1, y1, x2, y2 (pixels)
     conf: float
+    #: 17 COCO body keypoints ``(x, y, score)`` in pixels, from a pose model;
+    #: ``None`` with a box-only detector.
+    keypoints: np.ndarray | None = None
 
     @property
     def foot(self) -> tuple[float, float]:
