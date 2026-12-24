@@ -142,7 +142,7 @@ def _session(monkeypatch, phones: bool, q: queue.Queue | None = None):
     ctx = StoreContext(IdentityRegistry())
     ctx.apply_config({"rules": {"phone_min": 0.0005, "idle_min": 100}})  # ~0.03 s phone limit
     # Blank frames look alike: keep the two people apart for the ReID registry.
-    monkeypatch.setattr(ctx.activity.gallery, "match", lambda f: None)
+    monkeypatch.setattr(ctx.activity.gallery, "match", lambda f, ts=None: None)
     zone = Zone(ZONE, [(0.0, 0.4), (0.45, 0.4), (0.45, 1.0), (0.0, 1.0)])  # person 1's feet only
     s = DetectionSession("cam1", "rtsp://x/1", "Касса 2 верх", DetectorCfg(), loop=False,
                          zones=[zone], alert_queue=q, camera_id="cam-5", context=ctx)
@@ -238,8 +238,9 @@ def test_with_a_zone_drawn_only_the_zone_makes_the_cashier() -> None:
 
 
 def test_a_camera_without_zones_shows_the_cashier(monkeypatch) -> None:
-    s, _ = _session(monkeypatch, phones=False)
-    s._zones = []  # nobody drew «Место кассира» here
+    s, ctx = _session(monkeypatch, phones=False)
+    s._zones = []  # nobody drew «Место кассира» here...
+    ctx.cashier_zone_cameras.clear()  # ...or anywhere in the store
     monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
     monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)  # staying put makes the cashier at once
     s.start()
@@ -270,3 +271,24 @@ def test_once_found_the_cashier_spot_works_like_a_zone() -> None:
     t = _keep(act, 3, 90, t + 1, pos=(0.5, 0.45))
     t = _keep(act, 4, 90, t + 1, pos=(0.52, 0.99), camera="CAM 02")
     assert not act.is_cashier(3) and not act.is_cashier(4)
+
+
+def test_a_zone_on_any_camera_stops_the_guessing_everywhere(monkeypatch) -> None:
+    """The guess (stays put = cashier) is only a fallback for a store with no
+    «Место кассира» at all: a customer waiting by a display got called «Кассир»."""
+    s, ctx = _session(monkeypatch, phones=False)  # this camera has the zone
+    assert ctx.cashier_zone_cameras == {"Касса 2 верх"}
+    floor = DetectionSession("cam2", "rtsp://x/2", "Зал", DetectorCfg(), loop=False,
+                             zones=[], camera_id="cam-6", context=ctx)
+    monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
+    monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)
+    floor.meta_viewers = 1
+    floor.start()
+    deadline = time.time() + 3
+    kinds: set = set()
+    while time.time() < deadline:
+        time.sleep(0.05)
+        got = floor.peek_meta(0)
+        kinds |= {p["kind"] for p in (got[1] if got else {}).get("people", [])}
+    floor.stop()
+    assert kinds == {"visitor"}

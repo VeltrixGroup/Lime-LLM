@@ -129,7 +129,7 @@ onMounted(load);
 
   <div v-if="can('staff_tag')" class="card">
     <div style="display: flex; flex-direction: column; gap: 2px">
-      <strong style="font-size: 17px">Новые лица в служебных зонах</strong>
+      <strong style="font-size: 17px">Новые лица за кассой и в служебных зонах</strong>
       <span class="muted" style="font-size: 14px">Отметьте, кто из них сотрудник — дальше система будет узнавать его сама</span>
     </div>
     <div v-if="candidates.length" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px">
@@ -147,7 +147,7 @@ onMounted(load);
         </div>
       </div>
     </div>
-    <div v-else class="hint">Новых лиц нет. Они появляются, когда незнакомый человек проводит время в зоне, названной «Служебная зона» (склад, за кассой) — зоны рисуются в настройке камер.</div>
+    <div v-else class="hint">Новых лиц нет. Они появляются, когда незнакомый человек подолгу стоит за кассой (кассир) или проводит время в зоне «Служебная зона». Нажмите «Сотрудник» — дальше система узнаёт его по одежде на всех камерах.</div>
   </div>
 
   <div v-if="data" class="card flush">

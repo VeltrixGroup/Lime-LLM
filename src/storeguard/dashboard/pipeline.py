@@ -480,6 +480,8 @@ class DetectionSession:
         # Live cameras never loop; files may.
         self.loop = False if self._is_url else loop
         self._zones = list(zones or [])
+        if context is not None and any(zone_kind(z.name) == "cashier" for z in self._zones):
+            context.cashier_zone_cameras.add(filename)
         self._checkout_dwell_sec = checkout_dwell_sec
         #: Cloud camera id (if this session was started from the cabinet), so
         #: a raised event can be attributed to the right camera in the cloud.
@@ -891,8 +893,10 @@ class DetectionSession:
         obs: list[Observation] = []
         people: list[dict] = []
         n_staff = 0
-        # No «Место кассира» drawn here: the cashier is found by staying put.
-        auto_cashier = not any(zone_kind(z.name) == "cashier" for z in self._zones)
+        # No «Место кассира» drawn anywhere in the store: the cashier is
+        # guessed by staying put (a fallback; a drawn zone is exact).
+        auto_cashier = not ctx.cashier_zone_cameras and not any(
+            zone_kind(z.name) == "cashier" for z in self._zones)
         for t in tracks:
             gid = t.track_id
             if ctx.faces is not None:
@@ -905,7 +909,9 @@ class DetectionSession:
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
             area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
-            if emp_id is None and any(zone_kind(z) in ("staff", "cashier") for z in zones):
+            # A crop for «Новые лица»: an unknown person in a staff zone, or the
+            # cashier found without a zone (the owner tags who it is).
+            if emp_id is None and (cashier or any(zone_kind(z) in ("staff", "cashier") for z in zones)):
                 if ts - self._crop_at.get(gid, -1e9) >= _CROP_EVERY_SEC:
                     self._crop_at[gid] = ts
                     crop = _crop_jpeg(frame, t.box)
