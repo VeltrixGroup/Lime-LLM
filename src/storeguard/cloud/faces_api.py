@@ -1,5 +1,7 @@
 """Cabinet API for faces: the stop-list, incident face photos, employees' faces.
 
+* ``/api/faces/seen`` — faces from theft incidents, one card per person,
+  listed by themselves as the cameras raise incidents.
 * ``/api/stoplist`` — faces of people who stole: added from an incident
   («Добавить в стоп-лист»), seen again -> a «Человек из стоп-листа» incident.
 * ``/api/incidents/{id}/face.jpg`` — the best photo of the incident person's face.
@@ -14,9 +16,11 @@ image has no detection stack) uploading answers 503.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+import numpy as np
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -25,10 +29,44 @@ from sqlalchemy.orm import Session
 from storeguard.cloud import services
 from storeguard.cloud.auth import require_perm
 from storeguard.cloud.db import get_db
-from storeguard.cloud.models import Employee, EmployeeFace, Event, Membership, StopListFace, User
+from storeguard.cloud.models import (
+    INCIDENT_FALSE,
+    KIND_CATEGORY,
+    Employee,
+    EmployeeFace,
+    Event,
+    Membership,
+    StopListFace,
+    User,
+)
+from storeguard.faces import STAFF_FACE_THRESHOLD, STOPLIST_THRESHOLD
 
 #: Largest photo accepted for an employee's face.
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+
+#: «Замеченные лица»: people from incidents where they may have stolen.
+#: Not "Человек из стоп-листа" (already listed) and not an employee's own
+#: incidents (they are known by name); phone / idle are about staff.
+_NOT_SUSPECT_KINDS = tuple(
+    k for k, c in KIND_CATEGORY.items() if c not in ("theft", "cash") or k in ("stoplist", "staff_conceal")
+)
+#: At most this many incidents are looked at, and this many people shown.
+_SEEN_MAX_EVENTS = 500
+_SEEN_MAX_PEOPLE = 60
+
+
+def _unit(vec: Any) -> np.ndarray | None:
+    """A stored face vector, normalised; ``None`` if missing or malformed."""
+    if not vec or len(vec) != 512:
+        return None
+    v = np.asarray(vec, dtype=np.float32)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else None
+
+
+def _matrix(vecs: list[Any]) -> np.ndarray:
+    rows = [u for u in (_unit(v) for v in vecs) if u is not None]
+    return np.stack(rows) if rows else np.zeros((0, 512), np.float32)
 
 
 class StopListIn(BaseModel):
@@ -119,6 +157,86 @@ def build_faces_router() -> APIRouter:  # noqa: C901 - one router per screen set
         if not ev.face_jpeg:
             raise HTTPException(status_code=404, detail="no face")
         return Response(content=ev.face_jpeg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=60"})
+
+    # ---------- faces the cameras caught ----------
+
+    @r.get("/api/faces/seen")
+    def faces_seen(
+        days: int = Query(7, ge=1, le=90),
+        db: Session = Depends(get_db),
+        membership: Membership = Depends(require_perm("archive")),
+    ) -> dict:
+        """Faces from theft incidents of the last ``days``, one entry per person.
+
+        The same face in several incidents is one person ("замечен 3 раза").
+        Left out: false alarms, known employees, people already on the stop-list.
+        """
+        tid = membership.tenant_id
+        rows = db.execute(
+            select(Event.id, Event.number, Event.ts, Event.kind, Event.message, Event.camera_name, Event.face_embedding)
+            .where(
+                Event.tenant_id == tid,
+                Event.face_jpeg.is_not(None),
+                Event.ts >= services.utcnow() - timedelta(days=days),
+                Event.employee_id.is_(None),
+                Event.status != INCIDENT_FALSE,
+                Event.kind.not_in(_NOT_SUSPECT_KINDS),
+            )
+            .order_by(Event.ts.desc())
+            .limit(_SEEN_MAX_EVENTS)
+        ).all()
+        listed = db.execute(
+            select(StopListFace.embedding, StopListFace.source_event_id).where(StopListFace.tenant_id == tid)
+        ).all()
+        sources = {s for _, s in listed if s}
+        stop = _matrix([e for e, _ in listed])
+        staff = _matrix(db.scalars(
+            select(EmployeeFace.embedding).join(Employee).where(Employee.tenant_id == tid, Employee.active.is_(True))
+        ).all())
+
+        people: list[dict[str, Any]] = []  # newest first
+        for row in rows:
+            if row.id in sources:
+                continue
+            vec = _unit(row.face_embedding)
+            person = None
+            if vec is not None:
+                if len(stop) and float((stop @ vec).max()) >= STOPLIST_THRESHOLD:
+                    continue  # already on the stop-list
+                if len(staff) and float((staff @ vec).max()) >= STAFF_FACE_THRESHOLD:
+                    continue  # one of the employees
+                person = next(
+                    (p for p in people if p["vecs"] and max(float(v @ vec) for v in p["vecs"]) >= STOPLIST_THRESHOLD),
+                    None,
+                )
+            if person is None:
+                person = {"vecs": [], "rows": []}
+                people.append(person)
+            person["rows"].append(row)
+            if vec is not None:
+                person["vecs"].append(vec)
+
+        def out(p: dict[str, Any]) -> dict[str, Any]:
+            newest, oldest = p["rows"][0], p["rows"][-1]
+            clear = next((r for r in p["rows"] if _unit(r.face_embedding) is not None), None)
+            return {
+                "id": newest.id,
+                #: Incident whose face is shown (the newest).
+                "photo_event_id": newest.id,
+                #: Incident to add to the stop-list / mark as staff (a clear face), if any.
+                "event_id": clear.id if clear else None,
+                "count": len(p["rows"]),
+                "first_seen": services.as_utc(oldest.ts).isoformat(),
+                "last_seen": services.as_utc(newest.ts).isoformat(),
+                "cameras": sorted({r.camera_name for r in p["rows"] if r.camera_name}),
+                "incidents": [
+                    {"id": r.id, "num": r.number, "message": r.message or r.kind,
+                     "ts": services.as_utc(r.ts).isoformat()}
+                    for r in p["rows"][:5]
+                ],
+            }
+
+        return {"items": [out(p) for p in people[:_SEEN_MAX_PEOPLE]], "total": len(people), "days": days}
 
     # ---------- stop-list ----------
 
