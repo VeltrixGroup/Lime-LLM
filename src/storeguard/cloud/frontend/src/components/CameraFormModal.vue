@@ -27,8 +27,23 @@ const form = reactive({
   username: cam.username || "",
   password: "",
   process_every: cam.process_every || 1,
+  analysis_fps: cam.analysis_fps ?? null,
   enabled: props.camera ? props.camera.enabled : true,
 });
+// Frames a second the AI looks at; null = the store's default (12). A 25 fps
+// camera can only be analysed at 25/n (every 2nd, 3rd... frame: see
+// stream.min_frame_gap), so only rates that really happen are offered.
+const FPS = [
+  { value: null, label: "Обычно — 12 кадров/с (касса, зал)" },
+  { value: 25, label: "25 — каждый кадр (вдвое тяжелее)" },
+  { value: 8, label: "8 — вход и выход, улица" },
+  { value: 6, label: "6" },
+  { value: 5, label: "5 — склад, подсобка" },
+];
+// A rate set some other way (the API) stays selectable.
+if (cam.analysis_fps && !FPS.some((f) => f.value === cam.analysis_fps)) {
+  FPS.push({ value: cam.analysis_fps, label: String(cam.analysis_fps) });
+}
 const shared = ref(null); // the store's shared login ("Доступ к камерам")
 const check = ref(null); // { ok, stage, message } of the last check
 onMounted(async () => {
@@ -45,12 +60,12 @@ function connection() {
     return c;
   }
   c.ip = form.ip;
+  c.stream = form.stream;
   if (form.kind === "hikvision") {
     c.port = Number(form.port) || null;
     c.stream_path = form.stream_path;
   } else {
     c.onvif_port = Number(form.onvif_port) || null;
-    c.stream = form.stream;
   }
   c.username = form.ownLogin ? form.username : "";
   if (form.ownLogin && form.password) c.password = form.password;
@@ -93,7 +108,10 @@ async function save() {
   if (bad) return setStatus(`В зоне «${bad.name}» нужно минимум 3 точки`, true);
   busy.value = true;
   try {
-    const base = { name: form.name, process_every: Number(form.process_every) || 1, enabled: form.enabled, ...connection() };
+    const base = {
+      name: form.name, process_every: Number(form.process_every) || 1, analysis_fps: form.analysis_fps,
+      enabled: form.enabled, ...connection(),
+    };
     let saved;
     if (isNew) {
       saved = await api("/api/cameras", { method: "POST", body: { ...base, zones: zones.value } });
@@ -167,18 +185,21 @@ async function remove() {
             <input v-model.number="form.port" type="number" min="1" max="65535" :placeholder="`${shared?.port || 554} (общий)`" /></label>
           <label class="field light">Путь потока
             <input v-model.trim="form.stream_path" type="text" :placeholder="`общий: ${shared?.stream_path || '/ch1/main/av_stream'}`" />
-            <span class="hint">Пусто — общий. Доп. поток (легче для ПК): /Streaming/Channels/102</span></label>
+            <span class="hint">Пусто — общий.</span></label>
         </div>
         <div v-else class="grid2">
           <label class="field light">ONVIF-порт
             <input v-model.number="form.onvif_port" type="number" min="1" max="65535" placeholder="80" />
             <span class="hint">Обычно 80; у некоторых камер 8000, 8080 или 2020.</span></label>
-          <label class="field light">Поток
-            <select v-model="form.stream" class="input">
-              <option value="main">Основной (лучше качество)</option>
-              <option value="sub">Дополнительный (легче для ПК)</option>
-            </select></label>
         </div>
+        <label class="field light">Поток для анализа
+          <select v-model="form.stream" class="input">
+            <option value="main">Основной — полное разрешение</option>
+            <option value="sub">Дополнительный — легче для ПК</option>
+          </select>
+          <span class="hint">{{ form.stream === "sub"
+            ? "В десятки раз легче для компьютера. Лица на нём слишком мелкие — для камер над кассой, склада, улицы."
+            : "Нужен, где система узнаёт сотрудников и людей из стоп-листа по лицу: вход, касса сбоку, проходы на уровне глаз." }}</span></label>
 
         <label style="display: flex; align-items: center; gap: 10px">
           <input v-model="form.ownLogin" type="checkbox" class="big" />Свой логин и пароль для этой камеры</label>
@@ -196,10 +217,16 @@ async function remove() {
         <span style="font-size: 14px">{{ check.message }}</span>
       </div>
       <div class="grid2">
-        <label class="field light">Анализировать каждый N-й кадр
-          <input v-model.number="form.process_every" type="number" min="1" max="100" /></label>
+        <label class="field light">Кадров в секунду для анализа
+          <select v-model="form.analysis_fps" class="input">
+            <option v-for="f in FPS" :key="String(f.value)" :value="f.value">{{ f.label }}</option>
+          </select>
+          <span class="hint">Меньше — легче для компьютера. Камера отдаёт 25 кадров/с: ИИ берёт каждый 2-й (12), 3-й (8), 4-й (6) или 5-й (5).</span></label>
         <label style="display: flex; align-items: center; gap: 10px; margin-top: 22px"><input v-model="form.enabled" type="checkbox" class="big" />Камера включена</label>
       </div>
+      <label v-if="cam.process_every > 1" class="field light">Анализировать каждый N-й кадр (старая настройка)
+        <input v-model.number="form.process_every" type="number" min="1" max="100" />
+        <span class="hint">Работает вместе с кадрами в секунду. Поставьте 1, если выбрали частоту выше.</span></label>
       <div class="actions" style="justify-content: space-between">
         <div class="actions">
           <button class="btn sm" type="button" :disabled="testing" @click="test">{{ testing ? "Проверяем… до 20 с" : "Проверить подключение" }}</button>

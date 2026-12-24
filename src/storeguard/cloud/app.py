@@ -102,6 +102,7 @@ from storeguard.cloud.schemas import (
     ZoneOut,
     ZonesIn,
     DEFAULT_STREAM_PATH,
+    NoSubStream,
     build_camera_source,
     camera_ip,
     camera_label,
@@ -165,9 +166,17 @@ def _make_source(
     if not ip:
         raise HTTPException(status_code=422, detail="ip is required")
     if kind == "hikvision":
-        return build_camera_source(
-            ip, defaults, port=port, stream_path=stream_path, username=username, password=password
-        )
+        try:
+            return build_camera_source(
+                ip, defaults, port=port, stream_path=stream_path, username=username,
+                password=password, stream=stream or "main",
+            )
+        except NoSubStream as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Не удалось определить доп. поток для пути «{exc}». Выберите основной поток "
+                       "или впишите путь доп. потока в поле «Путь потока» (например /ch1/sub/av_stream).",
+            ) from None
     from storeguard.cloud import onvif
 
     user, pw = camera_login(username, password, defaults)
@@ -252,6 +261,7 @@ def _camera_out(cam: Camera, with_source: bool = True) -> CameraOut:
         onvif_port=cam.onvif_port,
         stream=cam.stream or "main",
         process_every=cam.process_every,
+        analysis_fps=cam.analysis_fps,
         enabled=cam.enabled,
         zones=[ZoneOut(id=z.id, name=z.name, points=z.points) for z in cam.zones],
     )
@@ -847,6 +857,7 @@ def create_cloud_app(
             username=username if kind != "rtsp" else "",
             password=password if kind != "rtsp" else "",
             process_every=body.process_every,
+            analysis_fps=body.analysis_fps,
             enabled=body.enabled,
             **conn,
         )
@@ -892,6 +903,8 @@ def create_cloud_app(
         _update_connection(db, cam, body, owner.tenant_id)
         if body.process_every is not None:
             cam.process_every = body.process_every
+        if "analysis_fps" in body.model_fields_set:
+            cam.analysis_fps = body.analysis_fps  # null: the store's default again
         if body.enabled is not None:
             cam.enabled = body.enabled
         db.commit()
@@ -1019,10 +1032,13 @@ def create_cloud_app(
         ):
             ip = camera_ip(cam.source)
             if cam.kind == "hikvision" and ip and _is_ip(ip):
-                cam.source = build_camera_source(
-                    ip, cfg, port=cam.port, stream_path=cam.stream_path,
-                    username=cam.username, password=cam.password,
-                )
+                link = dict(port=cam.port, stream_path=cam.stream_path,
+                            username=cam.username, password=cam.password)
+                try:
+                    cam.source = build_camera_source(ip, cfg, stream=cam.stream or "main", **link)
+                except NoSubStream:  # the new shared path has no known sub stream
+                    cam.source = build_camera_source(ip, cfg, **link)
+                    cam.stream = "main"
             elif cam.kind == "onvif" and not cam.username:
                 cam.source = with_login(cam.source, *shared_login)
         db.commit()

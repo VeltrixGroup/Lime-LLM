@@ -368,6 +368,7 @@ def create_app(
         camera_id: str | None = None,
         identities: IdentityRegistry | None = None,
         context: StoreContext | None = None,
+        max_fps: float | None = None,
     ) -> DetectionSession:
         return DetectionSession(
             session_id=session_id,
@@ -384,6 +385,7 @@ def create_app(
             identities=identities,
             context=context,
             action=app.state.action,
+            max_fps=max_fps,
         )
 
     def _new_context(tenant_id: str | None = None, port=None) -> StoreContext:
@@ -648,6 +650,8 @@ def create_app(
                 zones=_zones_from_cloud(c.get("zones", [])),
                 camera_id=c.get("id"),
                 context=ctx,
+                # This camera's own analysis rate from the panel (None: the default).
+                max_fps=c.get("analysis_fps") or None,
             )
             for c in cams
         ]

@@ -453,7 +453,9 @@ class DetectionSession:
         identities: IdentityRegistry | None = None,
         context: StoreContext | None = None,
         action: ActionCfg | None = None,
+        max_fps: float | None = None,
     ) -> None:
+        """``max_fps``: this camera's own analysis rate (``None``: ``detector.max_fps``)."""
         self.id = session_id
         self.source = source
         self.filename = filename
@@ -461,10 +463,11 @@ class DetectionSession:
         self.detector_cfg = detector
         self.process_every = max(1, int(process_every))
         self._is_url = source.lower().startswith(("rtsp://", "http://", "https://"))
-        #: Live cameras are analysed at most ``detector.max_fps`` times a
-        #: second (files: every frame). ``_rate`` is that as a share of a
-        #: usual 25 fps camera, for settings counted in frames.
-        self._max_fps = float(detector.max_fps) if self._is_url else 0.0
+        #: Live cameras are analysed at most ``max_fps`` (else
+        #: ``detector.max_fps``) times a second (files: every frame). ``_rate``
+        #: is that as a share of a usual 25 fps camera, for settings counted in frames.
+        fps = detector.max_fps if max_fps is None else max_fps
+        self._max_fps = float(fps) if self._is_url else 0.0
         self._rate = min(1.0, self._max_fps / _NOMINAL_CAMERA_FPS) if self._max_fps > 0 else 1.0
         #: Hard frames for re-training — live cameras only (a looping test
         #: video would just save the same frames again and again).

@@ -312,11 +312,13 @@ onUnmounted(() => {
       </div>
       <div class="table">
         <div style="min-width: 720px">
-          <div class="thead" style="grid-template-columns: 1.6fr 1.6fr 0.8fr 1fr 1fr">
-            <span>КАМЕРА</span><span>ПОТОК</span><span>ЗОНЫ</span><span>СТАТУС</span><span></span></div>
-          <div v-for="c in cams" :key="c.id" class="tr" style="grid-template-columns: 1.6fr 1.6fr 0.8fr 1fr 1fr">
+          <div class="thead" style="grid-template-columns: 1.5fr 1.5fr 1.1fr 0.6fr 1fr 0.9fr">
+            <span>КАМЕРА</span><span>ПОТОК</span><span>АНАЛИЗ</span><span>ЗОНЫ</span><span>СТАТУС</span><span></span></div>
+          <div v-for="c in cams" :key="c.id" class="tr" style="grid-template-columns: 1.5fr 1.5fr 1.1fr 0.6fr 1fr 0.9fr">
             <span><strong>{{ c.name }}</strong> <span class="muted mono" style="font-size: 12px">{{ c.code }}</span></span>
             <span class="muted mono" style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">{{ { hikvision: "Hikvision", onvif: "ONVIF", rtsp: "RTSP" }[c.kind] || "RTSP" }} · {{ c.label }}{{ c.username ? " · свой логин" : "" }}</span>
+            <span class="mono" style="font-size: 12px" :title="c.stream === 'sub' ? 'Дополнительный поток: легче для ПК, без распознавания лиц' : 'Основной поток: полное разрешение'">
+              {{ c.stream === "sub" ? "доп." : "основной" }} · {{ c.analysis_fps || 12 }} к/с</span>
             <span class="mono">{{ c.zones.length }}</span>
             <span :style="{ color: !c.enabled ? 'var(--muted)' : c.online ? 'var(--accent)' : 'var(--alert)' }">{{ !c.enabled ? "выключена" : c.online ? "в сети" : "нет сигнала" }}</span>
             <span style="justify-self: end"><button class="btn sm" type="button" @click="editing = c">Изменить</button></span>

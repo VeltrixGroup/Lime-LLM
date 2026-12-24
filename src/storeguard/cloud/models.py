@@ -230,8 +230,15 @@ class Camera(Base):
     stream_path: Mapped[str] = mapped_column(String(200), default="", server_default="", nullable=False)
     #: ONVIF: the camera's ONVIF (HTTP) port (None: 80) and which stream.
     onvif_port: Mapped[int | None] = mapped_column(nullable=True)
+    #: Which of the camera's streams detection opens: "main" (full
+    #: resolution) or "sub" (the camera's small second stream, ~18x cheaper to
+    #: decode — but too small for face recognition). ONVIF: asked for that
+    #: profile; Hikvision: the stream path is switched to the sub one.
     stream: Mapped[str] = mapped_column(String(8), default="main", server_default="main", nullable=False)
     process_every: Mapped[int] = mapped_column(default=1, nullable=False)
+    #: Frames a second this camera is analysed; None = the store's default
+    #: (``DetectorCfg.max_fps``). A warehouse needs a few, a register more.
+    analysis_fps: Mapped[int | None] = mapped_column(nullable=True)
     enabled: Mapped[bool] = mapped_column(default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, nullable=False

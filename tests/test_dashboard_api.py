@@ -34,9 +34,11 @@ class _FakeSession:
         identities=None,
         context=None,
         action=None,
+        max_fps=None,
     ) -> None:
         self.id = session_id
         self.context = context
+        self.max_fps = max_fps
         self.source = source
         self.filename = filename
         self.kind = kind
@@ -311,6 +313,7 @@ def test_cloud_session_passes_zones_and_camera_id(
                 "name": "Entrance",
                 "source": "rtsp://a/1",
                 "enabled": True,
+                "analysis_fps": 4,
                 "zones": [
                     {
                         "id": "z1",
@@ -319,6 +322,8 @@ def test_cloud_session_passes_zones_and_camera_id(
                     }
                 ],
             },
+            # Older servers send no rate: the store's default.
+            {"id": "c2", "name": "Hall", "source": "rtsp://a/2", "enabled": True, "zones": []},
         ],
     }
     monkeypatch.setattr(dashboard_app, "CloudClient", _FakeCloudClient)
@@ -327,9 +332,10 @@ def test_cloud_session_passes_zones_and_camera_id(
     )
     assert res.status_code == 200
 
-    [session] = client.app.state.sessions.values()
-    assert session.camera_id == "c1"
-    assert [z.name for z in session.zones] == ["checkout"]
+    by_id = {s.camera_id: s for s in client.app.state.sessions.values()}
+    assert [z.name for z in by_id["c1"].zones] == ["checkout"]
+    assert by_id["c1"].max_fps == 4  # this camera's own analysis rate
+    assert by_id["c2"].max_fps is None
 
 
 #: Like configs/zones/hall-1.yaml: zones loaded from --config / --zones.
