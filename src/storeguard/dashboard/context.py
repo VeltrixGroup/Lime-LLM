@@ -36,6 +36,9 @@ DEFAULT_RULES = {
 #: Colours of the design (feed dots / overlay boxes).
 COLOR_VISITOR = "#8AB4FF"
 COLOR_STAFF = "#B6F24A"
+#: The person at the cashier's spot ("Кассир"): their own colour, so the
+#: register is easy to follow on a busy camera.
+COLOR_CASHIER = "#C792FF"
 COLOR_WARN = "#FFC53D"
 COLOR_ALERT = "#FF8F5A"
 

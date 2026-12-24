@@ -256,6 +256,7 @@ onUnmounted(() => {
       <div class="card-head" style="gap: 12px">
         <div style="display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px" class="text-2">
           <span style="display: flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 2px solid var(--accent)"></span>Сотрудник</span>
+          <span style="display: flex; align-items: center; gap: 6px" title="Кто стоит в зоне «Место кассира»"><span style="width: 12px; height: 12px; border-radius: 3px; border: 2px solid #C792FF"></span>Кассир</span>
           <span style="display: flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 2px solid var(--visitor)"></span>Посетитель</span>
           <span style="display: flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 2px solid var(--warn)"></span>Таймер &lt; 5 мин</span>
           <span style="display: flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 2px solid var(--alert)"></span>Нарушение — запись</span>

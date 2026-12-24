@@ -1,0 +1,181 @@
+"""The cashier: whoever works the register's "Место кассира" zone.
+
+They get their own label and colour ("Кассир"), stop counting as a visitor,
+and are watched for phone use / idling like employees — so "the cashier is on
+the phone for 5 minutes" reaches the owner even if nobody tagged them yet.
+"""
+
+from __future__ import annotations
+
+import queue
+import time
+
+import numpy as np
+import pytest
+
+import storeguard.dashboard.pipeline as pipeline
+import storeguard.staff as staff
+from storeguard.config import DetectorCfg
+from storeguard.dashboard.context import COLOR_CASHIER, StoreContext
+from storeguard.dashboard.pipeline import DetectionSession
+from storeguard.geometry import Zone
+from storeguard.reid import IdentityRegistry
+from storeguard.staff import (
+    CANDIDATE_AFTER_SEC,
+    CASHIER_AFTER_SEC,
+    Observation,
+    StaffGallery,
+    StoreActivity,
+    zone_kind,
+)
+from storeguard.types import Track
+
+ZONE = "cashier Место кассира 1"  # what the panel's «Место кассира» button names it
+
+
+def _unit(seed: int, d: int = 16) -> np.ndarray:
+    v = np.random.default_rng(seed).normal(size=d).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+def test_cashier_zones_are_not_checkout_zones() -> None:
+    # "cashier" starts with "cash" and "кассир" with "касс" (checkout prefixes).
+    assert zone_kind(ZONE) == "cashier" and zone_kind("Кассир") == "cashier"
+    assert zone_kind("Место кассира") == "cashier"
+    assert zone_kind("checkout Касса 1") == "checkout" and zone_kind("Касса 2") == "checkout"
+
+
+def _stand(act: StoreActivity, gid: int, zones: list[str], seconds: int, t0: float, **kw) -> float:
+    for i in range(seconds + 1):
+        act.observe([Observation(gid=gid, zones=zones, **kw)], t0 + i)
+    return t0 + seconds
+
+
+def test_standing_at_the_cashier_spot_makes_the_cashier_and_undoes_the_visitor() -> None:
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    # Counted as a visitor first ("entered" after 3 s)...
+    _stand(act, 1, [ZONE], int(CASHIER_AFTER_SEC) - 2, t0)
+    assert not act.is_cashier(1)
+    # ...then, long enough behind the register, the cashier: no longer a visitor.
+    t = _stand(act, 1, [ZONE], 3, t0 + CASHIER_AFTER_SEC - 1)
+    assert act.is_cashier(1) and not act.is_staff(1)
+    entered = sum(r.get("entered", 0) for r in act.flush()["visitors"])
+    assert entered == 0
+    # Still the cashier after stepping into the hall.
+    act.observe([Observation(gid=1, zones=["shelf-1"])], t + 1)
+    assert act.is_cashier(1)
+
+
+def test_a_customer_at_the_checkout_or_briefly_behind_it_is_no_cashier() -> None:
+    act = StoreActivity(StaffGallery())
+    _stand(act, 2, ["checkout Касса 1"], 30, 1_000_000.0)
+    _stand(act, 3, [ZONE], int(CASHIER_AFTER_SEC) // 2, 1_000_000.0)
+    assert not act.is_cashier(2) and not act.is_cashier(3)
+
+
+def test_an_employee_at_the_cashier_spot_is_the_cashier_too() -> None:
+    g = StaffGallery()
+    amina = _unit(1)
+    g.load([{"id": "e1", "name": "Амина К.", "embeddings": [amina.tolist()]}])
+    act = StoreActivity(g)
+    _stand(act, 4, [ZONE], int(CASHIER_AFTER_SEC) + 1, 1_000_000.0, feature=amina)
+    assert act.is_staff(4) and act.is_cashier(4)
+
+
+def test_an_untagged_cashier_becomes_a_staff_candidate() -> None:
+    act = StoreActivity(StaffGallery())
+    _stand(act, 5, [ZONE], int(CANDIDATE_AFTER_SEC) + 2, 1_000_000.0, feature=_unit(3))
+    [cand] = act.take_candidates()
+    assert cand["zone"] == ZONE and cand["person_id"].endswith("-5")
+
+
+# ---------- a live session: label, colour, the phone alert ----------
+
+
+class _Stream:
+    def __init__(self, source, *a, **k) -> None:
+        self.n = 40
+
+    is_file = property(lambda self: False)
+    fps = property(lambda self: 25.0)
+
+    def read(self):
+        if self.n <= 0:
+            return None
+        self.n -= 1
+        time.sleep(0.005)
+        return np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def release(self) -> None:
+        pass
+
+
+class _Register:
+    """Person 1 stands behind the register, person 2 is a customer; phones optional."""
+
+    phones = True
+
+    def __init__(self, cfg) -> None:
+        pass
+
+    def reset(self) -> None:
+        pass
+
+    def update(self, frame):
+        return [
+            Track(track_id=1, box=(10.0, 10.0, 30.0, 60.0), conf=0.95),
+            Track(track_id=2, box=(60.0, 10.0, 80.0, 60.0), conf=0.9),
+        ]
+
+    def detect_phones(self, frame):
+        return [(15.0, 30.0, 20.0, 35.0), (65.0, 30.0, 70.0, 35.0)] if self.phones else []
+
+
+def _session(monkeypatch, phones: bool, q: queue.Queue | None = None):
+    monkeypatch.setattr(pipeline, "VideoStream", _Stream)
+    monkeypatch.setattr(_Register, "phones", phones)
+    monkeypatch.setattr(pipeline, "PersonTracker", _Register)
+    monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 0.01)  # the cashier at once
+    ctx = StoreContext(IdentityRegistry())
+    ctx.apply_config({"rules": {"phone_min": 0.0005, "idle_min": 100}})  # ~0.03 s phone limit
+    # Blank frames look alike: keep the two people apart for the ReID registry.
+    monkeypatch.setattr(ctx.activity.gallery, "match", lambda f: None)
+    zone = Zone(ZONE, [(0.0, 0.4), (0.45, 0.4), (0.45, 1.0), (0.0, 1.0)])  # person 1's feet only
+    s = DetectionSession("cam1", "rtsp://x/1", "Касса 2 верх", DetectorCfg(), loop=False,
+                         zones=[zone], alert_queue=q, camera_id="cam-5", context=ctx)
+    s.meta_viewers = 1
+    return s, ctx
+
+
+def test_the_cashier_on_the_phone_raises_an_alert(monkeypatch) -> None:
+    q: queue.Queue = queue.Queue()
+    s, ctx = _session(monkeypatch, phones=True, q=q)
+    s.start()
+    ev, frames, fps, cam_id, port, _on_sent = q.get(timeout=5)
+    s.stop()
+    assert ev.kind == "on_phone" and ev.track_id == 1 and cam_id == "cam-5"
+    assert ev.message.startswith("Кассир в телефоне") and ev.extra["role"] == "cashier"
+    assert ev.extra["employee_id"] is None
+    _, meta, _ = s.peek_meta(0)
+    by_kind = {p["kind"]: p for p in meta["people"]}
+    assert by_kind["cashier"]["label"].startswith("Кассир · телефон")
+    assert by_kind["visitor"]["label"].startswith("Посетитель #")  # the customer's phone doesn't count
+    assert meta["counts"] == {"all": 2, "staff": 1, "visitors": 1}
+    assert any(f["title"] == "Кассир взял телефон" for f in ctx.feed_since(0))
+    with pytest.raises(queue.Empty):  # one alert, for the cashier only
+        q.get(timeout=0.3)
+
+
+def test_the_cashier_has_their_own_colour(monkeypatch) -> None:
+    s, _ = _session(monkeypatch, phones=False)
+    s.start()
+    deadline = time.time() + 5
+    cashier = None
+    while time.time() < deadline and cashier is None:
+        time.sleep(0.05)
+        _, meta, _ = s.peek_meta(0)
+        cashier = next((p for p in (meta or {}).get("people", []) if p["kind"] == "cashier"), None)
+    s.stop()
+    assert cashier is not None
+    assert cashier["label"] == "Кассир" and cashier["color"] == COLOR_CASHIER == "#C792FF"

@@ -77,7 +77,8 @@ const KINDS = [
   { prefix: "checkout", label: "Касса", color: "#B6F24A", hint: "где покупатель оплачивает" },
   { prefix: "shelf", label: "Полка", color: "#8AB4FF", hint: "товар — для воронки и краж" },
   { prefix: "exit", label: "Выход", color: "#FF8F5A", hint: "вынос без оплаты" },
-  { prefix: "staff", label: "Служебная зона", color: "#FFC53D", hint: "склад, за кассой — новые лица сотрудников" },
+  { prefix: "cashier", label: "Место кассира", color: "#C792FF", hint: "за кассой — кто стоит здесь, тот кассир: телефон, бездействие" },
+  { prefix: "staff", label: "Служебная зона", color: "#FFC53D", hint: "склад, подсобка — новые лица сотрудников" },
 ];
 const kindOf = (name) => KINDS.find((k) => name.toLowerCase().startsWith(k.prefix)) || { label: "Зона", color: "#B9C2B2" };
 const zones = ref((props.camera?.zones || []).map((z) => ({ name: z.name, points: z.points.map((p) => [...p]) })));
@@ -237,7 +238,7 @@ async function remove() {
     </form>
 
     <div v-else class="form">
-      <span class="hint">Выберите зону и кликайте по кадру, чтобы поставить углы. Кассы, полки и выход нужны для воронки и краж; служебные зоны — чтобы система находила новых сотрудников.</span>
+      <span class="hint">Выберите зону и кликайте по кадру, чтобы поставить углы. Кассы, полки и выход нужны для воронки и краж; место кассира — чтобы следить, не сидит ли кассир в телефоне; служебные зоны — чтобы система находила новых сотрудников.</span>
       <div class="actions">
         <button v-for="k in KINDS" :key="k.prefix" class="btn sm" type="button" :title="k.hint" @click="addZone(k)">
           <span class="dot" :style="{ background: k.color }"></span>+ {{ k.label }}</button>

@@ -48,14 +48,24 @@ REJOIN_SIM = 0.45
 
 #: Unknown person this long (cumulative) in staff zones -> staff candidate.
 CANDIDATE_AFTER_SEC = 30.0
+#: This long (cumulative) at the cashier's spot behind the register -> the
+#: person is the cashier for the rest of their visit (a customer leaning over
+#: the counter for a moment is not).
+CASHIER_AFTER_SEC = 10.0
 #: Zone-name prefixes that mark staff-only areas ("служебные зоны").
 STAFF_ZONE_PREFIXES = ("staff", "служ", "склад", "storage", "back", "персонал")
 SHELF_PREFIXES = ("shelf", "полк", "стеллаж")
+#: The spot behind the register where the cashier stands ("Место кассира").
+#: Checked before the checkout prefixes: "cashier" starts with "cash" and
+#: "кассир" with "касс".
+CASHIER_PREFIXES = ("cashier", "кассир", "место кассира")
 CHECKOUT_PREFIXES = ("checkout", "касс", "cash")
 
 
 def zone_kind(name: str) -> str | None:
     n = name.strip().lower()
+    if n.startswith(CASHIER_PREFIXES):
+        return "cashier"
     if n.startswith(STAFF_ZONE_PREFIXES):
         return "staff"
     if n.startswith(SHELF_PREFIXES):
@@ -131,6 +141,9 @@ class Visit:
     staff_zone_sec: float = 0.0
     staff_zone: str = ""
     candidate_sent: bool = False
+    #: Seconds at the cashier's spot; past CASHIER_AFTER_SEC this is the cashier.
+    cashier_sec: float = 0.0
+    cashier: bool = False
     best_crop: bytes | None = None
     best_area: float = 0.0
     feature: np.ndarray | None = None
@@ -212,6 +225,12 @@ class StoreActivity:
     def is_staff(self, gid: int) -> bool:
         return self.label(gid)[0] is not None
 
+    def is_cashier(self, gid: int) -> bool:
+        """Stood at the cashier's spot long enough (employee or not yet known)."""
+        with self._lock:
+            v = self._visits.get(gid)
+            return bool(v and v.cashier)
+
     def set_staff(self, gid: int, employee_id: str, name: str, ts: float) -> None:
         """Person ``gid`` is this employee (their face matched): sure, so it sticks."""
         with self._lock:
@@ -225,6 +244,10 @@ class StoreActivity:
     def _make_staff(self, v: Visit, employee_id: str, name: str, ts: float) -> None:
         """Turn a "visitor" into an employee and undo their visitor counts (lock held)."""
         v.staff_id, v.staff_name = employee_id, name
+        self._undo_visitor(v, ts)
+
+    def _undo_visitor(self, v: Visit, ts: float) -> None:
+        """Take back what a "visitor" was counted for: they work here (lock held)."""
         if v.entered:  # was counted as a visitor before we knew
             self._bump(v.first, "entered", -1)
             v.entered = False
@@ -269,6 +292,14 @@ class StoreActivity:
                 if o.crop_jpeg is not None and o.area >= v.best_area:
                     v.best_crop, v.best_area = o.crop_jpeg, o.area
                 kinds = {zone_kind(z): z for z in o.zones}
+                # The cashier's spot: whoever stands there long enough is the
+                # cashier — an employee, or someone nobody tagged yet (then
+                # not a visitor either).
+                if "cashier" in kinds:
+                    v.cashier_sec += dt
+                    if not v.cashier and v.cashier_sec >= CASHIER_AFTER_SEC:
+                        v.cashier = True
+                        self._undo_visitor(v, ts)
 
                 if v.staff_id is not None:
                     if _in_hours(ts, self.open_time, self.close_time):
@@ -281,10 +312,14 @@ class StoreActivity:
                         day.status = (
                             "В телефоне" if o.phone else
                             "Бездействие" if o.idle else
-                            "На кассе" if "checkout" in kinds else
+                            "На кассе" if "checkout" in kinds or "cashier" in kinds else
                             "На складе" if "staff" in kinds else
                             "В зале"
                         )
+                    continue
+
+                if v.cashier:
+                    self._staff_candidate(v, kinds, dt)
                     continue
 
                 # visitor (or not yet recognised)
@@ -294,9 +329,9 @@ class StoreActivity:
                     old = self._rejoin_candidate(v, {x.gid for x in obs})
                     if old is not None:
                         # Same person: already counted (no new "вошёл"), or an
-                        # employee whose shift time goes on next frame.
+                        # employee / the cashier whose time goes on next frame.
                         v = self._merge_into(old, v)
-                        if v.staff_id is not None:
+                        if v.staff_id is not None or v.cashier:
                             continue
                 if not v.entered and checked and ts - v.first >= ENTER_AFTER_SEC:
                     v.entered = True
@@ -315,26 +350,33 @@ class StoreActivity:
                         v.paid = True
                         v.flag_ts["paid"] = ts
                         self._bump(ts, "paid")
-                if "staff" in kinds:
-                    v.staff_zone_sec += dt
-                    v.staff_zone = kinds["staff"]
-                    if (
-                        not v.candidate_sent
-                        and v.staff_zone_sec >= CANDIDATE_AFTER_SEC
-                        and v.feature is not None
-                        and len(self.gallery) < 500
-                    ):
-                        v.candidate_sent = True
-                        self._candidates.append({
-                            # Ids restart at 1 whenever the cameras restart;
-                            # the cloud keys candidates by this, and treated a
-                            # new person "3" as the old, already decided "3".
-                            "person_id": f"{self.run_id}-{o.gid}",
-                            "zone": v.staff_zone,
-                            "embedding": [float(x) for x in v.feature],
-                            "crop": v.best_crop,
-                        })
+                self._staff_candidate(v, kinds, dt)
             self._close_visits(ts)
+
+    def _staff_candidate(self, v: Visit, kinds: dict, dt: float) -> None:
+        """Unknown person working in a staff zone or at the cashier's spot: a
+        "new face" for the owner to tag as an employee (lock held)."""
+        zone = kinds.get("staff") or kinds.get("cashier")
+        if zone is None:
+            return
+        v.staff_zone_sec += dt
+        v.staff_zone = zone
+        if (
+            not v.candidate_sent
+            and v.staff_zone_sec >= CANDIDATE_AFTER_SEC
+            and v.feature is not None
+            and len(self.gallery) < 500
+        ):
+            v.candidate_sent = True
+            self._candidates.append({
+                # Ids restart at 1 whenever the cameras restart;
+                # the cloud keys candidates by this, and treated a
+                # new person "3" as the old, already decided "3".
+                "person_id": f"{self.run_id}-{v.gid}",
+                "zone": v.staff_zone,
+                "embedding": [float(x) for x in v.feature],
+                "crop": v.best_crop,
+            })
 
     def _rejoin_candidate(self, new: Visit, visible: set[int]) -> Visit | None:
         """An open visit the camera lost just before ``new`` appeared nearby.
