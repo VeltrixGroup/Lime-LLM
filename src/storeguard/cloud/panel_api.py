@@ -219,6 +219,12 @@ def _employee_names(db: Session, ids: set[str]) -> dict[str, str]:
     return {e.id: e.name for e in db.scalars(select(Employee).where(Employee.id.in_(ids)))}
 
 
+def _employee_photo(e: Employee) -> bytes | None:
+    """The employee's avatar: their first face photo, else a camera snapshot of them."""
+    face = next((f.photo_jpeg for f in e.faces if f.photo_jpeg), None)
+    return face or next((s.crop_jpeg for s in e.samples if s.crop_jpeg), None)
+
+
 def incident_out(ev: Event, names: dict[str, str]) -> dict[str, Any]:
     local = services.as_utc(ev.ts).astimezone()
     return {
@@ -734,6 +740,8 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
             "user_id": e.user_id,
             "samples": len(e.samples),
             "faces": len(e.faces),
+            #: Whether /api/employees/{id}/photo.jpg has a picture for the avatar.
+            "has_photo": _employee_photo(e) is not None,
             "status": (today_row.status or "На смене") if live else "Не на смене",
             "on_shift": live,
             "phone_min_today": round(today_row.phone_s / 60) if today_row else None,
@@ -819,11 +827,10 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         db: Session = Depends(get_db),
         membership: Membership = Depends(require_perm("staff_stats")),
     ) -> Response:
-        e = _employee(db, membership, emp_id)
-        crop = next((s.crop_jpeg for s in e.samples if s.crop_jpeg), None)
-        if crop is None:
+        photo = _employee_photo(_employee(db, membership, emp_id))
+        if photo is None:
             raise HTTPException(status_code=404, detail="no photo")
-        return Response(content=crop, media_type="image/jpeg")
+        return Response(content=photo, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
     @r.get("/api/employees/candidates")
     def candidates(

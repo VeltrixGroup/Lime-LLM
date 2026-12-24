@@ -440,3 +440,63 @@ def test_only_a_clear_face_is_sent_as_recognisable() -> None:
         session._add_person(ev)
         assert ev.extra["face_jpeg"] == b"\xff\xd8x"
         assert ("face_embedding" in ev.extra) is recognisable
+
+
+def test_the_employee_avatar_is_their_face_photo(app, owner, monkeypatch) -> None:
+    emp = owner.post("/api/employees", json={"name": "Анвар"}).json()
+    assert owner.get("/api/employees").json()["items"][0]["has_photo"] is False
+    assert owner.get(f"/api/employees/{emp['id']}/photo.jpg").status_code == 404
+
+    face = _jpeg(77)
+
+    class _FakeModels:
+        def from_photo(self, data):
+            return ANVAR, face, 0.8
+
+    monkeypatch.setattr(F, "enabled", lambda: True)
+    monkeypatch.setattr(F, "get_models", lambda *a, **k: _FakeModels())
+    owner.post(f"/api/employees/{emp['id']}/faces", files={"photo": ("a.jpg", b"x", "image/jpeg")})
+    assert owner.get("/api/employees").json()["items"][0]["has_photo"] is True
+    assert owner.get(f"/api/employees/{emp['id']}/photo.jpg").content == face
+
+
+def test_faces_from_theft_incidents_show_up_by_themselves_one_card_per_person(app, owner, monkeypatch) -> None:
+    ag = _agent(owner, app)
+    emp = owner.post("/api/employees", json={"name": "Анвар"}).json()
+
+    class _FakeModels:
+        def from_photo(self, data):
+            return ANVAR, _jpeg(50), 0.8
+
+    monkeypatch.setattr(F, "enabled", lambda: True)
+    monkeypatch.setattr(F, "get_models", lambda *a, **k: _FakeModels())
+    owner.post(f"/api/employees/{emp['id']}/faces", files={"photo": ("a.jpg", b"x", "image/jpeg")})
+
+    def incident(kind, vec=None, **kw):
+        body = {"kind": kind, "face_jpeg_b64": _b64(_jpeg()), **kw}
+        if vec is not None:
+            body["face_embedding"] = vec.tolist()
+        return ag.post("/api/agent/events", json=body).json()["id"]
+
+    thief_1 = incident("pocket", THIEF)
+    stranger = incident("exit_no_pay", STRANGER)
+    blurry = incident("exit_no_pay")  # a photo, too unclear to know the person again
+    thief_2 = incident("exit_no_pay", THIEF)  # the same person again
+    incident("on_phone", STRANGER)  # about staff, not theft
+    incident("staff_conceal", STRANGER, employee_id=emp["id"])  # a known employee
+    incident("pocket", ANVAR)  # an employee's face, not recognised at the time
+    false_alarm = incident("pocket", _unit(9))
+    owner.patch(f"/api/incidents/{false_alarm}", json={"status": "false"})
+    ag.post("/api/agent/events", json={"kind": "pocket"})  # no face at all
+
+    seen = owner.get("/api/faces/seen").json()
+    assert seen["total"] == 3
+    thief, blur, other = seen["items"]  # newest first
+    assert thief["count"] == 2 and thief["photo_event_id"] == thief_2 and thief["event_id"] == thief_2
+    assert [i["id"] for i in thief["incidents"]] == [thief_2, thief_1]
+    assert blur["count"] == 1 and blur["photo_event_id"] == blurry and blur["event_id"] is None
+    assert other["count"] == 1 and other["event_id"] == stranger
+
+    # On the stop-list now: the card leaves «Замеченные лица».
+    assert owner.post("/api/stoplist", json={"event_id": thief["event_id"]}).status_code == 201
+    assert [p["photo_event_id"] for p in owner.get("/api/faces/seen").json()["items"]] == [blurry, stranger]

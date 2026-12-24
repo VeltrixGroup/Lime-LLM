@@ -10,6 +10,7 @@ const candidates = ref([]);
 const modal = ref(null); // { mode: "new" | "edit" | "accept", candidate?, employee? }
 const form = reactive({ name: "", position: "", employee_id: "", active: true });
 const empFaces = ref([]); // face photos of the employee being edited
+const noPhoto = ref(new Set()); // avatars whose photo failed to load: show initials
 const uploading = ref(false);
 
 const STATUS_COLOR = { "На кассе": "var(--accent)", "В зале": "var(--accent)", "На складе": "var(--accent)", "На смене": "var(--accent)", "В телефоне": "var(--warn)", "Бездействие": "var(--warn)" };
@@ -157,7 +158,8 @@ onMounted(load);
         <div v-for="e in data.items" :key="e.id" class="tr" style="grid-template-columns: 2fr 1fr 1fr 1fr 1fr 1.6fr; padding-top: 14px; padding-bottom: 14px; cursor: pointer"
              @click="can('staff_tag') && open('edit', { employee: e })">
           <div class="who"><span class="avatar">
-            <img v-if="e.samples" :src="`/api/employees/${e.id}/photo.jpg`" alt="" @error="($event.target.style.display = 'none')" />
+            <img v-if="e.has_photo && !noPhoto.has(e.id)" :src="`/api/employees/${e.id}/photo.jpg?v=${e.faces}-${e.samples}`" alt=""
+                 @error="noPhoto = new Set(noPhoto).add(e.id)" />
             <template v-else>{{ initials(e.name) }}</template></span>
             <div class="t"><strong>{{ e.name }}</strong><small>{{ e.position || "—" }}{{ e.faces ? " · узнаётся по лицу" : e.samples ? "" : " · не узнаётся камерой" }}</small></div></div>
           <span style="font-size: 14px" :style="{ color: STATUS_COLOR[e.status] || 'var(--muted)' }">{{ e.status }}</span>
