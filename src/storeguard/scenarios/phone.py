@@ -27,9 +27,14 @@ if TYPE_CHECKING:
 _Box = tuple[float, float, float, float]
 
 
-#: A phone missing for less than this (missed detection, hand turned) doesn't
-#: end the "on the phone" streak; longer, and the timer starts over.
+#: Seen *without* a phone for less than this (missed detection, hand turned)
+#: doesn't end the "on the phone" streak; longer, and the timer starts over.
 PHONE_GRACE_SEC = 4.0
+#: The person not detected at all for less than this keeps their streak. A
+#: cashier seen from above, half out of the picture, is found in well under
+#: half the frames — a 4 s gap rule restarted their timer again and again and
+#: a 5-minute alert never came.
+PHONE_ABSENT_GRACE_SEC = 20.0
 
 
 @dataclass
@@ -37,7 +42,12 @@ class _PhoneState:
     since: float | None = None
     last_holding: float = 0.0
     last_seen: float = 0.0
+    #: First sighting without a phone since they last held one (None: holding).
+    empty_since: float | None = None
     alerted: bool = False
+
+    def reset(self) -> None:
+        self.since, self.empty_since, self.alerted = None, None, False
 
 
 class PhoneScenario:
@@ -60,9 +70,16 @@ class PhoneScenario:
     def holding_for(self, track_id: int, ts: float) -> float | None:
         """Seconds this track has been holding a phone, or ``None``."""
         st = self._state.get(track_id)
-        if st is None or st.since is None or ts - st.last_holding > PHONE_GRACE_SEC:
+        if st is None or st.since is None or self._broken(st, ts):
             return None
         return ts - st.since
+
+    @staticmethod
+    def _broken(st: _PhoneState, ts: float) -> bool:
+        """The streak is over: seen without a phone, or gone, for too long."""
+        if st.empty_since is not None and ts - st.empty_since > PHONE_GRACE_SEC:
+            return True
+        return ts - st.last_seen > PHONE_ABSENT_GRACE_SEC
 
     @staticmethod
     def _holds(person_box: _Box, phone_box: _Box) -> bool:
@@ -78,11 +95,14 @@ class PhoneScenario:
         events: list[Event] = []
         for tr in tracks:
             st = self._state.setdefault(tr.track_id, _PhoneState())
+            if st.since is not None and ts - st.last_seen > PHONE_ABSENT_GRACE_SEC:
+                st.reset()  # gone too long: a new streak if any
             st.last_seen = ts
             if phones and any(self._holds(tr.box, pb) for pb in phones):
-                if st.since is None or ts - st.last_holding > PHONE_GRACE_SEC:
+                if st.since is None or self._broken(st, ts):
                     st.since = ts
                     st.alerted = False
+                st.empty_since = None
                 st.last_holding = ts
                 if ts - st.since >= self.phone_sec and not st.alerted:
                     st.alerted = True
@@ -100,9 +120,11 @@ class PhoneScenario:
                             extra={"phone_sec": round(ts - st.since, 1)},
                         )
                     )
-            elif st.since is not None and ts - st.last_holding > PHONE_GRACE_SEC:
-                st.since = None
-                st.alerted = False
+            elif st.since is not None:
+                if st.empty_since is None:
+                    st.empty_since = ts
+                if ts - st.empty_since > PHONE_GRACE_SEC:
+                    st.reset()
         self._forget(ts)
         return events
 

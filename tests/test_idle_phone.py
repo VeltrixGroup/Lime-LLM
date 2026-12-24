@@ -89,6 +89,28 @@ def test_phone_survives_a_missed_detection() -> None:
     assert len(sc.update(_FRAME, [_PERSON], 2.0)) == 1  # still counted from 0.0
 
 
+def test_phone_streak_survives_the_person_dropping_out_of_detection() -> None:
+    """Seen from above, the cashier is detected in a fraction of frames: gaps
+    where nobody is found must not restart a 5-minute timer."""
+    sc = PhoneScenario("cam", _detector_returning([(12.0, 12.0, 16.0, 18.0)]), phone_sec=60.0)
+    assert sc.update(_FRAME, [_PERSON], 0.0) == []
+    for t in (12.0, 25.0, 40.0, 52.0):  # 10-15 s gaps without a detection
+        assert sc.update(_FRAME, [], t - 6.0) == []
+        assert sc.update(_FRAME, [_PERSON], t) == []
+        assert sc.holding_for(1, t) == t
+    assert len(sc.update(_FRAME, [_PERSON], 61.0)) == 1
+
+
+def test_phone_streak_ends_after_a_long_absence() -> None:
+    sc = PhoneScenario("cam", _detector_returning([(12.0, 12.0, 16.0, 18.0)]), phone_sec=30.0)
+    sc.update(_FRAME, [_PERSON], 0.0)
+    assert sc.holding_for(1, 25.0) is None  # gone 25 s: nothing to show
+    sc.update(_FRAME, [_PERSON], 25.0)  # back with a phone: a new streak from 25 s
+    assert sc.update(_FRAME, [_PERSON], 40.0) == []
+    assert sc.update(_FRAME, [_PERSON], 54.0) == []  # 29 s
+    assert len(sc.update(_FRAME, [_PERSON], 55.0)) == 1  # 30 s
+
+
 def test_phone_ignored_when_not_held() -> None:
     # phone center (85, 85) is outside the person box → never associated
     sc = PhoneScenario("cam", _detector_returning([(80.0, 80.0, 90.0, 90.0)]), phone_sec=1.0)
