@@ -41,6 +41,7 @@ from ultralytics.trackers.byte_tracker import BYTETracker
 from ultralytics.utils import IterableSimpleNamespace
 
 from .config import DetectorCfg, cuda_help, nvidia_gpu_present, pick_device, resolve_model
+from .faults import enable_crash_traces
 from .types import Track
 
 _console = Console()
@@ -555,6 +556,9 @@ class _ModelProcess:
 def _model_process_main(req, rep, shm_name: str, slot: int, weights: str, device: str,
                         imgsz: int, optimize: str) -> None:
     """The helper process: load the model, then batch and run what arrives."""
+    # A fresh interpreter (spawn): the app's crash traces don't carry over.
+    # Its stderr is the app's, so a native crash here lands in the same log.
+    enable_crash_traces()
     try:
         try:
             shm = shared_memory.SharedMemory(name=shm_name, track=False)
