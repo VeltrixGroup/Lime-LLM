@@ -22,6 +22,8 @@ from typing import Any, Protocol
 
 from rich.console import Console
 
+from storeguard import faces
+from storeguard.faces import FaceWatch
 from storeguard.reid import IdentityRegistry
 from storeguard.staff import StaffGallery, StoreActivity
 
@@ -43,6 +45,8 @@ KIND_TITLES = {
     "pocket": "Товар спрятан",
     "take_cash": "Деньги взяты без пробития чека",
     "pos_mismatch": "Товар передан без пробития чека",
+    "staff_conceal": "Сотрудник спрятал товар",
+    "stoplist": "Человек из стоп-листа",
     "on_phone": "В телефоне",
     "idle": "Бездействие",
     "camera_offline": "Камера потеряла сигнал",
@@ -53,6 +57,7 @@ class CloudPort(Protocol):
     def get_config(self) -> dict[str, Any]: ...
     def send_event(self, kind: str, **kw: Any) -> dict[str, Any] | None: ...
     def upload_clip(self, event_id: str, path: Any) -> Any: ...
+    def set_event_face(self, event_id: str, face_jpeg_b64: str, face_embedding: Any = None) -> Any: ...
     def push_stats(self, payload: dict[str, Any]) -> None: ...
     def push_candidate(self, payload: dict[str, Any]) -> None: ...
     def checkout(self, payload: dict[str, Any]) -> Any: ...
@@ -108,6 +113,12 @@ class StoreContext:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._names: dict[int, str] = {}
+        #: Best face per person, matched with staff faces and the stop-list
+        #: (``None`` with STOREGUARD_FACES=0). The models load in the background.
+        self.faces: FaceWatch | None = None
+        if faces.enabled():
+            faces.get_models()
+            self.faces = FaceWatch(faces.get_models, on_staff=self._staff_by_face)
 
     # ---- config ----
 
@@ -117,7 +128,13 @@ class StoreContext:
         self.activity.open_time = store.get("open_time", "00:00")
         self.activity.close_time = store.get("close_time", "23:59")
         self.gallery.load(cfg.get("employees") or [])
+        if self.faces is not None:
+            self.faces.load(cfg.get("faces"))
         self.pos_enabled = bool(cfg.get("pos_enabled"))
+
+    def _staff_by_face(self, gid: int, employee_id: str, name: str, ts: float) -> None:
+        """A face matched an employee's photo: this person is staff."""
+        self.activity.set_staff(gid, employee_id, name, ts)
 
     @property
     def phone_sec(self) -> float:
@@ -173,6 +190,8 @@ class StoreContext:
         self._thread.start()
 
     def stop(self) -> None:
+        if self.faces is not None:
+            self.faces.close()
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)

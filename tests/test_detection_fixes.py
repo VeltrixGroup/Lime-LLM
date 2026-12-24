@@ -14,7 +14,7 @@ from storeguard.dashboard.pipeline import DetectionSession
 from storeguard.geometry import Zone
 from storeguard.reid import IdentityRegistry
 from storeguard.scenarios.exit_no_pay import ExitNoPayScenario
-from storeguard.types import Track
+from storeguard.types import Event, Track
 
 _FRAME = np.zeros((400, 600, 3), dtype=np.uint8)
 _SHELF = Zone("shelf-1", [(0.0, 0.0), (0.3, 0.0), (0.3, 0.3), (0.0, 0.3)])
@@ -160,7 +160,9 @@ def test_an_error_after_detection_does_not_stop_the_camera(monkeypatch) -> None:
         session.stop()
 
 
-def test_employees_are_not_checked_for_shoplifting() -> None:
+def test_employees_skip_the_exit_rule_but_hiding_goods_is_checked_for_everyone() -> None:
+    # Restocking and walking out of the door is an employee's job; hiding
+    # goods in a pocket is theft whoever does it.
     session = DetectionSession("cam1", "rtsp://cam.local/1", "Aisle", DetectorCfg(),
                                loop=False, zones=[_SHELF, _EXIT])
 
@@ -184,7 +186,38 @@ def test_employees_are_not_checked_for_shoplifting() -> None:
     session._analyse = lambda *a: []
     session.context.activity.is_staff = lambda gid: gid == 1  # person 1 works here
     session._analyse_frame(_FRAME, [_track(1, SHELF), _track(2, SHELF)], 1.0)
-    assert seen == {"exit_no_pay": [2], "pocket": [2], "take_cash": [1, 2]}
+    assert seen == {"exit_no_pay": [2], "pocket": [1, 2], "take_cash": [1, 2]}
+
+
+def test_an_employee_hiding_goods_is_its_own_incident_with_their_name() -> None:
+    session = DetectionSession("cam1", "rtsp://cam.local/1", "Aisle", DetectorCfg(),
+                               loop=False, zones=[_SHELF, _EXIT])
+
+    class _Ids:
+        def update(self, frame, tracks, ts):
+            return tracks
+
+    class _Pocket:
+        kind = "pocket"
+
+        def update(self, frame, tracks, ts):
+            return [Event("pocket", "Aisle", "", ts, track_id=t.track_id) for t in tracks]
+
+    class _NoExit:
+        def update(self, frame, tracks, ts):
+            return []
+
+    session._identities = _Ids()
+    session._exit_scenario = _NoExit()
+    session._action_scenarios = [_Pocket()]
+    session._analyse = lambda *a: []
+    activity = session.context.activity
+    activity.set_staff(1, "emp-1", "Анвар", 0.0)  # person 1 is Анвар
+    _, _, events, _ = session._analyse_frame(_FRAME, [_track(1, SHELF), _track(2, SHELF)], 1.0)
+    assert {ev.track_id: ev.kind for ev in events} == {1: "staff_conceal", 2: "pocket"}
+
+    session._add_person(events[0])
+    assert events[0].extra["employee_id"] == "emp-1"
 
 
 # ---- the frame reader survives a decoder error --------------------------------

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 import { api } from "../api";
 import { can, CATEGORY_COLOR, setStatus, STATUS } from "../store";
 import Icon from "../components/Icon.vue";
@@ -18,6 +18,14 @@ const linkedId = route.query.id || null; // the incident a link (Telegram) opene
 const detail = ref(null);
 const playing = ref(false);
 const videoError = ref(false);
+// The person's face: a better shot can reach the incident after it was
+// raised, so the photo URL changes per opening.
+const faceVer = ref(0);
+const askStop = ref(false);
+const stopNote = ref("");
+const askStaff = ref(false);
+const employees = ref([]);
+const staffId = ref("");
 
 const CHIPS = ["all", "theft", "cash", "refund", "phone", "idle"];
 const RANGE_LABEL = { today: "Сегодня", week: "Неделя", month: "Месяц", custom: "Период" };
@@ -45,6 +53,10 @@ async function load() {
 async function loadDetail() {
   playing.value = false;
   videoError.value = false;
+  askStop.value = false;
+  askStaff.value = false;
+  stopNote.value = "";
+  faceVer.value = Date.now();
   detail.value = null;
   const id = selectedId.value;
   if (!id) return;
@@ -68,6 +80,43 @@ async function review(status) {
     if (before === "new" && out.status !== "new") data.value.new_count = Math.max(0, data.value.new_count - 1);
     else if (before !== "new" && out.status === "new") data.value.new_count += 1;
     setStatus(status === "confirmed" ? "Нарушение подтверждено" : "Отмечено как ложная тревога");
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+async function addToStoplist() {
+  const id = detail.value.id;
+  try {
+    const out = await api("/api/stoplist", { method: "POST", body: { event_id: id, note: stopNote.value } });
+    if (detail.value && detail.value.id === id) detail.value = { ...detail.value, added_to_stoplist: out.id };
+    askStop.value = false;
+    stopNote.value = "";
+    setStatus("Добавлен в стоп-лист — камеры сообщат, если этот человек придёт снова");
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+async function openStaff() {
+  try {
+    employees.value = (await api("/api/employees")).items;
+    if (!employees.value.length) {
+      setStatus("Сначала добавьте сотрудника в разделе «Сотрудники»", true);
+      return;
+    }
+    staffId.value = detail.value.employee_id || employees.value[0].id;
+    askStaff.value = true;
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+async function markStaff() {
+  try {
+    await api(`/api/employees/${staffId.value}/faces/from-incident`, { method: "POST", body: { event_id: detail.value.id } });
+    askStaff.value = false;
+    setStatus("Лицо добавлено сотруднику — камеры будут узнавать его по лицу");
   } catch (err) {
     setStatus(err.message, true);
   }
@@ -207,6 +256,35 @@ const tag = computed(() => {
         <div style="padding: 12px; border-radius: 10px; background: var(--bg-sunk); display: flex; flex-direction: column"><span class="muted" style="font-size: 12px">Камера</span><strong>{{ detail.camera_name || "—" }}</strong></div>
         <div style="padding: 12px; border-radius: 10px; background: var(--bg-sunk); display: flex; flex-direction: column"><span class="muted" style="font-size: 12px">Кто</span><strong>{{ detail.who }}</strong></div>
         <div style="padding: 12px; border-radius: 10px; background: var(--bg-sunk); display: flex; flex-direction: column"><span class="muted" style="font-size: 12px">Уверенность ИИ</span><strong class="mono">{{ detail.score != null ? Math.round(detail.score * 100) + "%" : "—" }}</strong></div>
+      </div>
+
+      <div v-if="detail.has_face || detail.kind === 'stoplist'" style="display: flex; gap: 14px; align-items: flex-start; padding: 12px; border-radius: 10px; background: var(--bg-sunk)">
+        <img v-if="detail.has_face" :src="`/api/incidents/${detail.id}/face.jpg?v=${faceVer}`" alt="Лицо человека"
+             style="width: 110px; height: 138px; object-fit: cover; border-radius: 8px; flex: none; background: var(--bg-active)" />
+        <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; font-size: 14px">
+          <strong>Лицо человека</strong>
+          <span v-if="detail.kind === 'stoplist'" style="color: var(--alert)">Из стоп-листа{{ detail.stoplist_note ? `: ${detail.stoplist_note}` : "" }} ·
+            <RouterLink to="/faces" style="color: var(--accent)">Лица</RouterLink></span>
+          <span v-else-if="detail.added_to_stoplist" class="muted">Этот человек в стоп-листе ·
+            <RouterLink to="/faces" style="color: var(--accent)">Лица</RouterLink></span>
+          <span v-else-if="!detail.face_recognisable" class="muted">Лицо мелкое или нечёткое — по нему не получится узнать человека снова.</span>
+          <span v-else class="muted">Добавьте в стоп-лист — камеры узнают этого человека, когда он придёт снова.</span>
+          <form v-if="askStop" style="display: flex; gap: 6px; flex-wrap: wrap" @submit.prevent="addToStoplist">
+            <input v-model.trim="stopNote" class="input sm" maxlength="200" placeholder="Что взял, когда (необязательно)" style="flex: 1 1 200px" />
+            <button class="btn sm danger" type="submit">Добавить</button>
+            <button class="btn sm" type="button" @click="askStop = false">Отмена</button>
+          </form>
+          <form v-else-if="askStaff" style="display: flex; gap: 6px; flex-wrap: wrap" @submit.prevent="markStaff">
+            <select v-model="staffId" class="input sm" style="flex: 1 1 200px">
+              <option v-for="e in employees" :key="e.id" :value="e.id">{{ e.name }}</option></select>
+            <button class="btn sm primary" type="submit">Сохранить</button>
+            <button class="btn sm" type="button" @click="askStaff = false">Отмена</button>
+          </form>
+          <div v-else-if="detail.face_recognisable" style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button v-if="can('resolve') && !detail.added_to_stoplist && detail.kind !== 'stoplist'" class="btn sm danger" type="button" @click="askStop = true">Добавить в стоп-лист</button>
+            <button v-if="can('staff_tag') && detail.kind !== 'stoplist'" class="btn sm" type="button" @click="openStaff">Это наш сотрудник</button>
+          </div>
+        </div>
       </div>
 
       <div v-if="detail.status !== 'new' && detail.reviewed_at" class="muted" style="font-size: 14px">

@@ -56,6 +56,9 @@ class CloudClient:
         ts: str | None = None,
         employee_id: str | None = None,
         duration_sec: float | None = None,
+        face_jpeg_b64: str | None = None,
+        face_embedding: list[float] | None = None,
+        stoplist_id: str | None = None,
     ) -> dict[str, Any]:
         """Push one detection event (metadata); returns the created event.
 
@@ -71,6 +74,9 @@ class CloudClient:
             "score": score,
             "employee_id": employee_id,
             "duration_sec": duration_sec,
+            "face_jpeg_b64": face_jpeg_b64,
+            "face_embedding": face_embedding,
+            "stoplist_id": stoplist_id,
         }
         if ts is not None:
             body["ts"] = ts
@@ -91,6 +97,18 @@ class CloudClient:
             )
         r.raise_for_status()
         return r.json()
+
+    def set_event_face(
+        self, event_id: str, face_jpeg_b64: str, face_embedding: list[float] | None = None
+    ) -> bool:
+        """A better face of the incident's person (``/api/agent/events/{id}/face``)."""
+        r = self.session.post(
+            f"{self.base}/api/agent/events/{event_id}/face",
+            json={"face_jpeg_b64": face_jpeg_b64, "face_embedding": face_embedding},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return True
 
     def push_stats(self, payload: dict[str, Any]) -> None:
         """Visitor / employee stat deltas plus camera status (``/api/agent/stats``)."""

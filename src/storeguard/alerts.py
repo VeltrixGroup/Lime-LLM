@@ -49,6 +49,9 @@ def dedup_key(event: Event) -> tuple:
     return (event.camera, event.kind, person)
 
 
+_BINARY_EXTRA = ("face_jpeg", "face_embedding")
+
+
 def event_payload(event: Event, clip_path: Path | None = None) -> dict:
     """Build the JSON body sent to webhooks (and mirrored in events.jsonl)."""
     payload = {
@@ -59,7 +62,8 @@ def event_payload(event: Event, clip_path: Path | None = None) -> dict:
         "iso_time": datetime.fromtimestamp(event.ts).astimezone().isoformat(),
         "track_id": event.track_id,
         "score": event.score,
-        "extra": dict(event.extra) if event.extra else {},
+        # A face photo / vector is for the cloud, not for JSON logs and webhooks.
+        "extra": {k: v for k, v in (event.extra or {}).items() if k not in _BINARY_EXTRA},
     }
     if clip_path is not None:
         payload["clip_path"] = str(clip_path)

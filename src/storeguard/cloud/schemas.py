@@ -526,6 +526,9 @@ class AgentConfigOut(BaseModel):
     store: dict = {}
     #: Employee gallery: [{"id", "name", "embeddings": [[float, ...], ...]}].
     employees: list[dict] = []
+    #: Face galleries: {"employees": [{"id", "name", "embeddings"}],
+    #: "stoplist": [{"id", "note", "embedding"}]} (see storeguard.faces).
+    faces: dict = {}
     #: True once the store's POS sends receipts (enables checkout cross-checks).
     pos_enabled: bool = False
 
@@ -543,6 +546,18 @@ class EventIn(BaseModel):
     ts: datetime | None = None
     employee_id: str | None = None
     duration_sec: float | None = None
+    #: Best photo of the person's face (JPEG, base64) and its 512-d vector.
+    face_jpeg_b64: str | None = Field(default=None, max_length=280_000)
+    face_embedding: list[float] | None = Field(default=None, max_length=512)
+    #: The stop-list entry a "stoplist" sighting matched.
+    stoplist_id: str | None = Field(default=None, max_length=32)
+
+
+class EventFaceIn(BaseModel):
+    """A better face of an incident's person, sent after the incident."""
+
+    face_jpeg_b64: str = Field(min_length=1, max_length=280_000)
+    face_embedding: list[float] | None = Field(default=None, max_length=512)
 
 
 class EventOut(BaseModel):

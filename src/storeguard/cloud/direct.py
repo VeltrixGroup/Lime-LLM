@@ -62,6 +62,7 @@ class DirectCloud:
 
     def send_event(self, kind: str, **kw: Any) -> dict[str, Any] | None:
         ts = kw.pop("ts", None)
+        kw["face_jpeg"] = services.decode_face(kw.pop("face_jpeg_b64", None))
         with self._sf() as db:
             ev = services.record_event(
                 db, self.tenant_id, kind=kind,
@@ -87,6 +88,14 @@ class DirectCloud:
                 return {}
             services.attach_clip(db, ev, str(Path(path).resolve()), "video/mp4")
         return {"id": event_id}
+
+    def set_event_face(
+        self, event_id: str, face_jpeg_b64: str, face_embedding: list[float] | None = None
+    ) -> bool:
+        with self._sf() as db:
+            return services.set_event_face(
+                db, self.tenant_id, event_id, services.decode_face(face_jpeg_b64), face_embedding
+            )
 
     def push_stats(self, payload: dict[str, Any]) -> None:
         with self._sf() as db:

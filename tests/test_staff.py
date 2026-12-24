@@ -200,7 +200,7 @@ def test_session_raises_phone_event_for_staff_only(monkeypatch) -> None:
                          alert_queue=q, camera_id="cam-1", context=ctx)
     s.meta_viewers = 1
     s.start()
-    ev, frames, fps, cam_id, port = q.get(timeout=5)
+    ev, frames, fps, cam_id, port, _on_sent = q.get(timeout=5)
     s.stop()
     assert ev.kind == "on_phone" and ev.extra["employee_id"] == "e1"
     assert ev.message.startswith("В телефоне") and cam_id == "cam-1"

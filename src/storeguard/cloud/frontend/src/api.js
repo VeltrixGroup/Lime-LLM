@@ -31,7 +31,9 @@ export function humanError(detail) {
 
 export async function api(path, { method = "GET", body } = {}) {
   const opts = { method, headers: {} };
-  if (body !== undefined) {
+  if (body instanceof FormData) {
+    opts.body = body; // a file upload: the browser sets the multipart header
+  } else if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }

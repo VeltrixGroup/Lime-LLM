@@ -50,6 +50,7 @@ from storeguard.cloud.models import (
     PosReceipt,
     Role,
     StaffCandidate,
+    StopListFace,
     TelegramConfig,
     TelegramRecipient,
     Tenant,
@@ -238,6 +239,10 @@ def incident_out(ev: Event, names: dict[str, str]) -> dict[str, Any]:
         "time": local.strftime("%H:%M"),
         "date": local.strftime("%d.%m"),
         "has_clip": bool(ev.clip_path),
+        "has_face": bool(ev.face_jpeg),
+        #: Whether "Добавить в стоп-лист" can work (the face is big enough).
+        "face_recognisable": bool(ev.face_jpeg and ev.face_embedding),
+        "stoplist_id": ev.stoplist_id,
         "reviewed_at": services.as_utc(ev.reviewed_at).isoformat() if ev.reviewed_at else None,
         "reviewed_via": ev.reviewed_via,
     }
@@ -525,6 +530,13 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         # about incidents from before a group was even connected.
         out["telegram_deliveries"] = services.telegram_summary(ev)
         out["reviewed_by_name"] = _reviewer_name(db, ev)
+        listed = db.scalar(select(StopListFace.id).where(
+            StopListFace.tenant_id == membership.tenant_id, StopListFace.source_event_id == ev.id))
+        #: This incident's person is already on the stop-list (that entry's id).
+        out["added_to_stoplist"] = listed
+        entry = db.get(StopListFace, ev.stoplist_id) if ev.stoplist_id else None
+        #: A «Человек из стоп-листа» incident: who they are on the list.
+        out["stoplist_note"] = entry.note if entry else None
         return out
 
     @r.post("/api/incidents/{event_id}/telegram")
@@ -721,6 +733,7 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
             "active": e.active,
             "user_id": e.user_id,
             "samples": len(e.samples),
+            "faces": len(e.faces),
             "status": (today_row.status or "На смене") if live else "Не на смене",
             "on_shift": live,
             "phone_min_today": round(today_row.phone_s / 60) if today_row else None,
@@ -740,7 +753,7 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
         emps = db.scalars(
             select(Employee)
             .where(Employee.tenant_id == membership.tenant_id)
-            .options(selectinload(Employee.samples))
+            .options(selectinload(Employee.samples), selectinload(Employee.faces))
             .order_by(Employee.created_at)
         ).all()
         stats = db.scalars(
