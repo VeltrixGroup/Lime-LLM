@@ -242,7 +242,9 @@ def build_live_proxy_router(upstream_base: str, session_factory=None) -> APIRout
 
         await websocket.accept()
         try:
-            async with websockets.connect(f"{ws_base}/api/ws/frames") as upstream:
+            query = websocket.url.query
+            upstream_url = f"{ws_base}/api/ws/frames" + (f"?{query}" if query else "")
+            async with websockets.connect(upstream_url) as upstream:
 
                 async def client_to_upstream() -> None:
                     try:
