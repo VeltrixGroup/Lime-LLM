@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import time
 
@@ -374,3 +375,54 @@ def test_someone_in_the_store_for_long_is_offered_as_a_new_face() -> None:
     for i in range(0, 600, 5):
         act.observe([Observation(gid=4, feature=_unit(42))], t0 + i)
     assert act.take_candidates() == []
+
+
+
+def test_staying_long_makes_staff_and_the_look_is_known_again(tmp_path, monkeypatch) -> None:
+    """Twenty minutes in the store: «Сотрудник?», taken out of the visitors.
+    The same clothes later (a new id, or after a restart) at once."""
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    look = _unit(61)
+    for i in range(0, int(LONG_STAY_SEC) - 30, 5):
+        act.observe([Observation(gid=4, feature=look)], t0 + i)
+    assert not act.is_likely_staff(4)
+    assert act.flush()["visitors"]  # counted as a visitor so far
+    for i in range(int(LONG_STAY_SEC) - 30, int(LONG_STAY_SEC) + 30, 5):
+        act.observe([Observation(gid=4, feature=look)], t0 + i)
+    assert act.is_likely_staff(4) and act.label(4) == (None, "")
+    entered = sum(r.get("entered", 0) for r in act.flush()["visitors"])
+    assert entered == -1  # the visitor counted before is taken back
+    # Later, a new id in the same clothes: «Сотрудник?» on the first look.
+    act.observe([Observation(gid=80, feature=look)], t0 + 3000)
+    assert act.is_likely_staff(80)
+    # After a restart too.
+    fresh = StoreActivity(StaffGallery())
+    fresh.import_learned(json.loads(json.dumps(act.export_learned())), t0 + 4000)
+    fresh.observe([Observation(gid=1, feature=look)], t0 + 4000)
+    assert fresh.is_likely_staff(1)
+    # Somebody else, ten minutes: a customer.
+    for i in range(0, 600, 5):
+        act.observe([Observation(gid=5, feature=-look)], t0 + 5000 + i)
+    assert not act.is_likely_staff(5)
+
+
+def test_still_objects_the_detector_learned_survive_a_restart(tmp_path, monkeypatch) -> None:
+    """A sock stand looks like legs to the pose model; the detector learns it
+    in 20 s, but it was a «Посетитель» again for those 20 s after every restart."""
+    from storeguard.detector import PersonTracker
+
+    monkeypatch.setenv("STOREGUARD_LEARNED_DIR", str(tmp_path))
+    tracker = PersonTracker.__new__(PersonTracker)
+    tracker._static_boxes = [(12.0, (1240.0, 980.0, 1370.0, 1340.0))]
+    ctx = StoreContext(IdentityRegistry(), tenant_id="store-1")
+    ctx.remember_static("CAM 03", tracker.export_static(2688, 1520))
+    ctx.save_learned()
+
+    again = StoreContext(IdentityRegistry(), tenant_id="store-1")
+    fresh = PersonTracker.__new__(PersonTracker)
+    fresh._static_boxes = []
+    fresh.import_static(again.static_for("CAM 03"), 1344, 760)  # the sub stream this time
+    [(_, box)] = fresh._static_boxes
+    assert box == pytest.approx((620.0, 490.0, 685.0, 670.0), abs=0.5)
+    assert again.static_for("CAM 04") == []

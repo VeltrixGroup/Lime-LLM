@@ -981,6 +981,16 @@ class PersonTracker:
         info.suppressed = info.static and still and unsure
         return info
 
+    def export_static(self, w: int, h: int) -> list[list[float]]:
+        """The still objects learned so far, as frame fractions ``[x1, y1, x2, y2]``."""
+        return [[b[0] / w, b[1] / h, b[2] / w, b[3] / h] for _, b in self._static_boxes]
+
+    def import_static(self, boxes: list[list[float]], w: int, h: int) -> None:
+        """Still objects learned by an earlier run (frame fractions): a sock
+        stand that looks like legs was a «Посетитель» again for its first 20 s
+        after every restart."""
+        self._static_boxes = [(0.0, (b[0] * w, b[1] * h, b[2] * w, b[3] * h)) for b in boxes][-64:]
+
     def _forget_old(self) -> None:
         horizon = self._frame_no - max(1, self.cfg.track_buffer) - 1
         for tid in [t for t, i in self._info.items() if i.last_frame < horizon]:
