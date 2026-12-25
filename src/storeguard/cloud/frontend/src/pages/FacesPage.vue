@@ -159,7 +159,7 @@ onUnmounted(() => clearInterval(timer));
         <button type="button" :class="{ on: days === 30 }" @click="pickDays(30)">Месяц</button>
       </div>
     </div>
-    <div v-if="seen && seen.items.length" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px">
+    <div v-if="seen && seen.items.length" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 12px">
       <div v-for="p in seen.items" :key="p.id" style="padding: 14px; border-radius: 12px; background: var(--bg-sunk); border: 1px solid var(--line); display: flex; gap: 14px">
         <div style="width: 96px; height: 120px; flex: none; border-radius: 10px; background: var(--bg-active); overflow: hidden">
           <img :src="`/api/incidents/${p.photo_event_id}/face.jpg`" alt="Лицо" style="width: 100%; height: 100%; object-fit: cover" />
@@ -173,14 +173,14 @@ onUnmounted(() => clearInterval(timer));
             <RouterLink v-for="i in p.incidents" :key="i.id" :to="{ path: '/incidents', query: { id: i.id } }" style="color: var(--accent)">#{{ i.num }}</RouterLink></span>
           <form v-if="acting && acting.id === p.id && acting.mode === 'stop'" style="display: flex; flex-direction: column; gap: 6px" @submit.prevent="addSeenToStoplist(p)">
             <input v-model.trim="seenNote" class="input sm" maxlength="200" placeholder="Что взял, когда (необязательно)" />
-            <div style="display: flex; gap: 6px">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
               <button class="btn sm danger" type="submit">Добавить</button>
               <button class="btn sm" type="button" @click="acting = null">Отмена</button>
             </div>
           </form>
           <form v-else-if="acting && acting.id === p.id && acting.mode === 'staff'" style="display: flex; flex-direction: column; gap: 6px" @submit.prevent="markSeenStaff(p)">
             <select v-model="staffId" class="input sm"><option v-for="e in employees" :key="e.id" :value="e.id">{{ e.name }}</option></select>
-            <div style="display: flex; gap: 6px">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
               <button class="btn sm primary" type="submit">Сохранить</button>
               <button class="btn sm" type="button" @click="acting = null">Отмена</button>
             </div>
@@ -202,7 +202,7 @@ onUnmounted(() => clearInterval(timer));
       <span class="muted" style="font-size: 14px">Камеры узнают этих людей по лицу и сразу присылают в Telegram «Человек из стоп-листа» с фото.
         Чтобы добавить человека, нажмите «В стоп-лист» на его карточке выше или в инциденте.</span>
     </div>
-    <div v-if="data && data.items.length" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px">
+    <div v-if="data && data.items.length" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 12px">
       <div v-for="s in data.items" :key="s.id" style="padding: 14px; border-radius: 12px; background: var(--bg-sunk); border: 1px solid var(--line); display: flex; gap: 14px">
         <div style="width: 96px; height: 120px; flex: none; border-radius: 10px; background: var(--bg-active); overflow: hidden; display: flex; align-items: center; justify-content: center">
           <img v-if="s.has_photo" :src="`/api/stoplist/${s.id}/photo.jpg`" alt="" style="width: 100%; height: 100%; object-fit: cover" />
@@ -211,7 +211,7 @@ onUnmounted(() => clearInterval(timer));
         <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px">
           <form v-if="editing === s.id" style="display: flex; flex-direction: column; gap: 6px" @submit.prevent="saveNote(s)">
             <input v-model.trim="note" class="input sm" maxlength="200" placeholder="Например: кофе, 12 декабря" />
-            <div style="display: flex; gap: 6px">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
               <button class="btn sm primary" type="submit">Сохранить</button>
               <button class="btn sm" type="button" @click="editing = null">Отмена</button>
             </div>
@@ -221,7 +221,7 @@ onUnmounted(() => clearInterval(timer));
           <RouterLink v-if="s.source_event_id" :to="{ path: '/incidents', query: { id: s.source_event_id } }" style="color: var(--accent)">Инцидент #{{ s.source_num }}</RouterLink>
           <span :style="{ color: s.seen_count ? 'var(--alert)' : 'var(--muted)' }">
             {{ s.seen_count ? `Замечен снова: ${times(s.seen_count)}, последний — ${when(s.last_seen)}` : "Больше не появлялся" }}</span>
-          <div v-if="can('resolve') && editing !== s.id" style="display: flex; gap: 6px; margin-top: auto">
+          <div v-if="can('resolve') && editing !== s.id" style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto">
             <button class="btn sm" type="button" @click="startEdit(s)">Изменить</button>
             <button class="btn sm danger-ghost" type="button" @click="remove(s)">Убрать</button>
           </div>

@@ -140,7 +140,7 @@ onMounted(load);
         </div>
         <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px">
           <span class="muted" style="font-size: 13px">{{ seen(c) }}</span>
-          <div style="display: flex; gap: 6px">
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
             <button class="btn sm primary" type="button" @click="open('accept', { candidate: c })">Сотрудник</button>
             <button class="btn sm" type="button" @click="reject(c)">Нет</button>
           </div>
