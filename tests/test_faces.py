@@ -547,3 +547,57 @@ def test_a_face_on_a_phone_is_a_video() -> None:
     assert watch.best(4) is None
     watch.offer("Касса", 5, FRAME, BOX, ts=1.0, phones=[(200.0, 200.0, 240.0, 260.0)])  # elsewhere
     assert watch.best(5) is not None
+
+
+# ---------------------------------------------------------------- faces learned from the cameras
+
+
+def _near(base: np.ndarray, seed: int, amount: float) -> np.ndarray:
+    v = base + amount * _unit(seed)
+    return (v / np.linalg.norm(v)).astype(np.float32)
+
+
+def test_a_sure_clear_face_of_an_employee_becomes_one_more_reference() -> None:
+    """One photo from the owner; the cameras add their angles. A face from
+    another angle, unlike the photo but still surely theirs, is kept."""
+    watch, models = _watch()
+    watch.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    angle = _near(ANVAR, 50, 0.9)  # ~0.74 like the photo: theirs, a new angle
+    assert F.LEARN_FACE_SIM <= float(angle @ ANVAR) < F.LEARN_FACE_DISTINCT
+    models.detector.next = [_face(90)]
+    models.embedder.vec = angle
+    watch.offer("Касса", 5, FRAME, BOX, ts=1.0)
+    assert len(watch.export_learned()["emp-1"]) == 1
+    # Next time that angle comes, it matches the learned face, not only the photo.
+    hard = _near(angle, 51, 0.35)
+    assert watch._staff.match(hard)[2] > float(hard @ ANVAR)
+    # A config refresh (every minute) keeps what was learned.
+    watch.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    assert len(watch._staff.bank) == 2
+
+
+def test_a_doubtful_or_blurry_match_is_not_learned() -> None:
+    watch, models = _watch()
+    watch.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    models.embedder.vec = _near(ANVAR, 52, 1.7)  # matches (>=0.42) but not surely
+    assert F.STAFF_FACE_THRESHOLD <= float(models.embedder.vec @ ANVAR) < F.LEARN_FACE_SIM
+    models.detector.next = [_face(90)]
+    watch.offer("Касса", 6, FRAME, BOX, ts=1.0)
+    models.embedder.vec = _near(ANVAR, 50, 0.9)
+    models.detector.next = [_face(30, yaw=0.2)]  # small and turned: poor quality
+    watch.offer("Касса", 7, FRAME, BOX, ts=1.0)
+    assert watch.export_learned() == {}
+
+
+def test_learned_faces_survive_a_restart() -> None:
+    watch, models = _watch()
+    cfg = {"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]}
+    watch.load(cfg)
+    models.detector.next = [_face(90)]
+    models.embedder.vec = _near(ANVAR, 50, 0.9)
+    watch.offer("Касса", 5, FRAME, BOX, ts=1.0)
+    saved = watch.export_learned()
+    again, _ = _watch()
+    again.import_learned(saved)
+    again.load(cfg)
+    assert len(again._staff.bank) == 2

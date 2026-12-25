@@ -7,6 +7,7 @@ the phone for 5 minutes" reaches the owner even if nobody tagged them yet.
 
 from __future__ import annotations
 
+import json
 import queue
 import time
 
@@ -23,7 +24,10 @@ from storeguard.reid import IdentityRegistry
 from storeguard.staff import (
     CANDIDATE_AFTER_SEC,
     CASHIER_AFTER_SEC,
+    LEARNED_TTL_SEC,
     SPOT_AFTER_SEC,
+    SITTING_SEC,
+    SPOT_CONFIRM_SEC,
     SPOTS_MAX,
     CASHIER_STAY_SEC,
     STAY_BREAK_SEC,
@@ -304,17 +308,57 @@ def test_a_zone_on_any_camera_stops_the_guessing_everywhere(monkeypatch) -> None
 
 def test_cashier_spots_do_not_pile_up() -> None:
     """Each guess used to add a spot: one customer who waited long at the
-    counter made its front «the cashier's spot» for every customer after."""
+    counter made its front «the cashier's spot» for every customer after.
+    Now at most SPOTS_MAX per camera; the least used goes first."""
     act = StoreActivity(StaffGallery())
     t = 1_000_000.0
-    for gid, pos in enumerate([(0.2, 0.9), (0.22, 0.91), (0.5, 0.6), (0.8, 0.5)], start=1):
+    for gid, pos in enumerate([(0.2, 0.9), (0.22, 0.91), (0.5, 0.6), (0.8, 0.5), (0.1, 0.2)], start=1):
         t = _keep(act, gid, int(CASHIER_STAY_SEC) + 1, t + 200, pos=pos)
         assert act.is_cashier(gid)
     spots = act._cashier_spots["CAM 05"]
-    assert len(spots) == SPOTS_MAX and spots[-1] == pytest.approx((0.8, 0.5), abs=0.02)
-    # A customer passing the oldest place no longer counts as the cashier.
-    _keep(act, 9, int(SPOT_AFTER_SEC) + 5, t + 200, pos=(0.2, 0.9))
+    assert len(spots) == SPOTS_MAX
+    assert (spots[0].x, spots[0].y, spots[0].visits) == (0.2, 0.9, 2)  # the cashier's: kept
+    # A customer standing where a one-off was found no longer counts as the cashier.
+    _keep(act, 9, int(SPOT_AFTER_SEC) + 5, t + 200, pos=(0.5, 0.6))
     assert not act.is_cashier(9)
+
+
+def test_a_confirmed_cashier_spot_is_a_real_cashier_after_a_restart(monkeypatch) -> None:
+    """The spot where the cashier worked for hours, over several sittings, is
+    as sure as a drawn zone: «Кассир» with alerts, and it survives a restart
+    (CAM 11, 2026-12-25: «Посетитель» with a phone, 3 min after a deploy)."""
+    act = StoreActivity(StaffGallery())
+    t = 1_000_000.0
+    t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, t, pos=(0.3, 0.8))
+    assert act.is_cashier(1) and act.is_guessed_cashier(1)  # a guess: no alerts yet
+    t = _keep(act, 1, int(SPOT_CONFIRM_SEC), t + 1, pos=(0.3, 0.8))
+    t = _keep(act, 2, 60, t + 300, pos=(0.31, 0.8))  # after a break, back at the spot
+    assert act.is_cashier(2) and act.is_guessed_cashier(2)  # one sitting so far
+    t = _keep(act, 2, int(SITTING_SEC), t + 1, pos=(0.31, 0.8))  # a second sitting
+    assert act.is_cashier(2) and not act.is_guessed_cashier(2)
+
+    saved = json.loads(json.dumps(act.export_learned()))  # what StoreContext writes
+    fresh = StoreActivity(StaffGallery())  # the service restarted
+    fresh.import_learned(saved, t + 600)
+    t2 = _keep(fresh, 7, int(SPOT_AFTER_SEC) + 2, t + 600, pos=(0.3, 0.81))
+    assert fresh.is_cashier(7) and not fresh.is_guessed_cashier(7)
+    # A spot unused for two weeks is forgotten.
+    old = StoreActivity(StaffGallery())
+    old.import_learned(saved, t2 + 15 * 86400)
+    assert old._cashier_spots == {}
+
+
+def test_learned_looks_survive_a_restart_until_they_expire() -> None:
+    act = StoreActivity(StaffGallery())
+    look = _unit(21)
+    act.gallery.learn("e1", "Эзерханова А.", look, 1_000_000.0)
+    saved = json.loads(json.dumps(act.export_learned()))
+    fresh = StoreActivity(StaffGallery())
+    fresh.import_learned(saved, 1_000_000.0 + 3600)
+    assert fresh.gallery.match(look, 1_000_000.0 + 3600)[:2] == ("e1", "Эзерханова А.")
+    stale = StoreActivity(StaffGallery())
+    stale.import_learned(saved, 1_000_000.0 + LEARNED_TTL_SEC + 1)
+    assert stale.gallery.match(look, 1_000_000.0 + LEARNED_TTL_SEC + 1) is None
 
 
 class _RegisterScored(_Register):
@@ -347,3 +391,17 @@ def test_a_phone_like_thing_on_the_counter_raises_no_alert(monkeypatch) -> None:
     with pytest.raises(queue.Empty):
         q.get(timeout=1.0)
     s.stop()
+
+
+
+def test_customers_at_a_spot_a_customer_taught_never_confirm_it() -> None:
+    """A customer who waited 10 minutes taught the front of the counter as a
+    cashier spot. A hundred customers standing there a minute each must not
+    make it «Кассир» with alerts."""
+    act = StoreActivity(StaffGallery())
+    t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, 1_000_000.0, pos=(0.6, 0.4))
+    for gid in range(2, 102):
+        t = _keep(act, gid, 60, t + 30, pos=(0.6, 0.4))
+    [spot] = act._cashier_spots["CAM 05"]
+    assert spot.visits == 1 and not spot.confirmed
+    assert act.is_guessed_cashier(101)  # still only a guess: no alerts

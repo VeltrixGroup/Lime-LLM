@@ -943,9 +943,11 @@ class DetectionSession:
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
             area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
-            # A crop for «Новые лица»: an unknown person in a staff zone, or the
-            # cashier found without a zone (the owner tags who it is).
-            if emp_id is None and (cashier or any(zone_kind(z) in ("staff", "cashier") for z in zones)):
+            # A crop for «Новые лица»: an unknown person in a staff zone, the
+            # cashier found without a zone (guessed ones too), or someone in
+            # the store for long (the owner tags who it is).
+            if emp_id is None and (any(zone_kind(z) in ("staff", "cashier") for z in zones)
+                                   or ctx.activity.wants_crop(gid)):
                 if ts - self._crop_at.get(gid, -1e9) >= _CROP_EVERY_SEC:
                     self._crop_at[gid] = ts
                     crop = _crop_jpeg(frame, t.box)
