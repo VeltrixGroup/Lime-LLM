@@ -96,6 +96,14 @@ HEAD_MARGIN = 0.25
 #: screen up, is found at 0.15-0.25 in some frames (CAM 05 replay).
 PHONE_CONF = 0.15
 PHONE_MEMORY_SEC = 2.0
+#: A face this sure to be an employee's, and this good, is kept as one more
+#: of their reference faces: the owner uploads one photo, the store's own
+#: cameras add their angles and light. Strict: a stranger kept would spread.
+LEARN_FACE_SIM = 0.55
+LEARN_FACE_QUALITY = 0.6
+#: ...only when unlike those they have (a new angle), at most this many.
+LEARN_FACE_DISTINCT = 0.85
+LEARN_FACE_MAX = 10
 #: People unseen this long are forgotten (their best shot goes with them).
 FORGET_AFTER_SEC = 900.0
 #: A stop-list person raises one alert per this many seconds at most.
@@ -460,6 +468,9 @@ class FaceWatch:
         self._people: dict[int, _Person] = {}
         self._staff = _Gallery.build([])
         self._stop = _Gallery.build([])
+        #: Employees from the cloud config, and faces learned from the cameras.
+        self._staff_cfg: list[tuple[str, str, list]] = []
+        self._learned_faces: dict[str, list[np.ndarray]] = {}
         self._hits: list[StopHit] = []
         self._lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue(maxsize=48)
@@ -471,14 +482,44 @@ class FaceWatch:
     def load(self, cfg: dict | None) -> None:
         """``{"employees": [{"id", "name", "embeddings"}], "stoplist": [{"id", "note", "embedding"}]}``."""
         cfg = cfg or {}
-        staff = _Gallery.build(
-            [(e["id"], e.get("name", ""), e.get("embeddings") or []) for e in cfg.get("employees") or []]
-        )
+        staff_cfg = [(e["id"], e.get("name", ""), list(e.get("embeddings") or []))
+                     for e in cfg.get("employees") or []]
         stop = _Gallery.build(
             [(s["id"], s.get("note", ""), [s.get("embedding")]) for s in cfg.get("stoplist") or []]
         )
         with self._lock:
-            self._staff, self._stop = staff, stop
+            self._staff_cfg, self._stop = staff_cfg, stop
+            self._rebuild_staff()
+
+    def _rebuild_staff(self) -> None:
+        """Employees' photos plus the faces learned for them (lock held)."""
+        self._staff = _Gallery.build(
+            [(i, n, vecs + self._learned_faces.get(i, [])) for i, n, vecs in self._staff_cfg]
+        )
+
+    def _learn_face(self, employee_id: str, emb: np.ndarray) -> None:
+        """Keep a clear, sure face of an employee as a reference (lock held)."""
+        g = self._staff
+        if employee_id not in g.ids:
+            return
+        rows = g.bank[g.owner == g.ids.index(employee_id)]
+        if len(rows) and float(np.max(rows @ emb)) >= LEARN_FACE_DISTINCT:
+            return  # like one they have
+        kept = self._learned_faces.get(employee_id, [])
+        self._learned_faces[employee_id] = (kept + [emb.astype(np.float32)])[-LEARN_FACE_MAX:]
+        self._rebuild_staff()
+
+    def export_learned(self) -> dict:
+        """Faces learned for employees, to keep across a restart (JSON-able)."""
+        with self._lock:
+            return {i: [[round(float(x), 5) for x in v] for v in vs] for i, vs in self._learned_faces.items() if vs}
+
+    def import_learned(self, data: dict) -> None:
+        with self._lock:
+            self._learned_faces = {
+                i: [np.asarray(v, dtype=np.float32) for v in vs][-LEARN_FACE_MAX:] for i, vs in (data or {}).items()
+            }
+            self._rebuild_staff()
 
     @property
     def models(self) -> FaceModels | None:
@@ -614,6 +655,8 @@ class FaceWatch:
             staff_hit = self._staff.match(emb) if clear else None
             stop_hit = self._stop.match(emb) if clear else None
             new_staff = None
+            if staff_hit is not None and staff_hit[2] >= LEARN_FACE_SIM and q >= LEARN_FACE_QUALITY:
+                self._learn_face(staff_hit[0], emb)
             if staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD and p.staff_id != staff_hit[0]:
                 p.staff_id = staff_hit[0]
                 new_staff = staff_hit

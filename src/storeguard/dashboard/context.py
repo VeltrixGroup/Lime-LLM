@@ -14,10 +14,13 @@ still works locally; nothing is reported anywhere.
 from __future__ import annotations
 
 import base64
+import json
+import os
 import threading
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from typing import Any, Protocol
 
 from rich.console import Console
@@ -93,6 +96,11 @@ def gpu_load() -> float | None:
 class StoreContext:
     sync_every_sec = 30.0
     config_every_sec = 60.0
+    #: What the store learned by itself (cashier spots, today's looks of
+    #: employees, their faces from the cameras) is saved this often, and on
+    #: stop, to STOREGUARD_LEARNED_DIR/<store>.json: a restart (a deploy, a
+    #: crash) used to wipe it and everyone was «Посетитель» again.
+    save_every_sec = 120.0
 
     def __init__(
         self,
@@ -126,6 +134,38 @@ class StoreContext:
         if faces.enabled():
             faces.get_models()
             self.faces = FaceWatch(faces.get_models, on_staff=self._staff_by_face)
+        learned_dir = Path(os.environ.get("STOREGUARD_LEARNED_DIR", "data/learned"))
+        self._learned_path = learned_dir / f"{tenant_id}.json" if tenant_id else None
+        self.load_learned()
+
+    # ---- what the store learned by itself, kept across restarts ----
+
+    def load_learned(self) -> None:
+        if self._learned_path is None or not self._learned_path.is_file():
+            return
+        try:
+            data = json.loads(self._learned_path.read_text(encoding="utf-8"))
+            self.activity.import_learned(data, time.time())
+            if self.faces is not None:
+                self.faces.import_learned(data.get("faces") or {})
+        except Exception as exc:  # noqa: BLE001 - start fresh rather than not at all
+            _console.log(f"[yellow]store: learned state not loaded: {exc}[/yellow]")
+
+    def save_learned(self) -> None:
+        if self._learned_path is None:
+            return
+        try:
+            data = self.activity.export_learned()
+            data["faces"] = self.faces.export_learned() if self.faces is not None else {}
+            if not any(data.values()) and not self._learned_path.exists():
+                return  # nothing learned yet: no file
+            data["saved"] = round(time.time(), 1)
+            self._learned_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._learned_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._learned_path)
+        except Exception as exc:  # noqa: BLE001
+            _console.log(f"[yellow]store: learned state not saved: {exc}[/yellow]")
 
     # ---- config ----
 
@@ -204,11 +244,16 @@ class StoreContext:
             self._thread.join(timeout=5)
             self._thread = None
         self.sync_once()  # last deltas
+        self.save_learned()
 
     def _run(self) -> None:
         last_cfg = 0.0
+        last_save = time.monotonic()
         while True:
             now = time.monotonic()
+            if now - last_save >= self.save_every_sec:
+                last_save = now
+                self.save_learned()
             if now - last_cfg >= self.config_every_sec:
                 last_cfg = now
                 try:

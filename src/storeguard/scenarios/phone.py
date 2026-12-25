@@ -176,6 +176,12 @@ class PhoneScenario:
             return None
         return ts - st.since
 
+    def rearm(self, track_id: int) -> None:
+        """This track's alert is still to come (it was not to be sent yet)."""
+        st = self._state.get(track_id)
+        if st is not None:
+            st.alerted = False
+
     @staticmethod
     def _broken(st: _PhoneState, ts: float) -> bool:
         """The streak is over: seen without a phone, or gone, for too long."""

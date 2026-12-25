@@ -22,6 +22,7 @@ from storeguard.staff import (
     CASHIER_STAY_SEC,
     LEARNED_TTL_SEC,
     LEFT_AFTER_SEC,
+    LONG_STAY_SEC,
     Observation,
     StaffGallery,
     StoreActivity,
@@ -326,3 +327,50 @@ def test_embedded_dashboard_uses_logged_in_store(cloud, tmp_path, monkeypatch) -
     (s,) = started["sessions"]
     assert s.filename == "Касса" and s.context.tenant_id == tenant
     s.context.stop()
+
+
+def test_the_store_remembers_what_it_learned_across_a_restart(tmp_path, monkeypatch) -> None:
+    """A deploy or a crash restarts the service: the cashier spot and the
+    looks learned today are saved per store and read back."""
+    monkeypatch.setenv("STOREGUARD_LEARNED_DIR", str(tmp_path))
+    ctx = StoreContext(IdentityRegistry(), tenant_id="store-1")
+    t = time.time()
+    with ctx.activity._lock:
+        spot = ctx.activity._learn_spot("192.168.1.2", (0.3, 0.8), t)
+        spot.used_s, spot.visits = 4000.0, 3
+    ctx.gallery.learn("e1", "Эзерханова А.", _unit(31), t)
+    ctx.save_learned()
+    assert (tmp_path / "store-1.json").is_file()
+
+    again = StoreContext(IdentityRegistry(), tenant_id="store-1")
+    [kept] = again.activity._cashier_spots["192.168.1.2"]
+    assert kept.confirmed and (kept.x, kept.y) == (0.3, 0.8)
+    assert again.gallery.match(_unit(31), t + 60)[0] == "e1"
+    # Another store, or a context without one, starts empty.
+    assert StoreContext(IdentityRegistry(), tenant_id="store-2").activity._cashier_spots == {}
+    assert StoreContext(IdentityRegistry()).activity._cashier_spots == {}
+
+
+def test_someone_in_the_store_for_long_is_offered_as_a_new_face() -> None:
+    """An employee sweeping outside: no zone, no face on that camera. Twenty
+    minutes in the store: offered in «Новые лица»; still not labelled staff."""
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    feat = _unit(41)
+    for i in range(0, int(LONG_STAY_SEC) - 200, 5):
+        act.observe([Observation(gid=3, feature=feat)], t0 + i)
+    assert not act.wants_crop(3) and act.take_candidates() == []
+    for i in range(int(LONG_STAY_SEC) - 200, int(LONG_STAY_SEC) + 60, 5):
+        act.observe([Observation(gid=3, feature=feat, area=100,
+                                 crop_jpeg=b"jpg" if act.wants_crop(3) else None)], t0 + i)
+    (cand,) = act.take_candidates()
+    assert cand["zone"].startswith("Долго в магазине") and cand["crop"] == b"jpg"
+    assert act.label(3) == (None, "")
+    # Her id changes later in the day: she is not offered again.
+    for i in range(0, int(LONG_STAY_SEC) + 60, 5):
+        act.observe([Observation(gid=13, feature=feat, area=100, crop_jpeg=b"jpg")], t0 + 5000 + i)
+    assert act.take_candidates() == []
+    # A customer in and out in 10 minutes: nothing.
+    for i in range(0, 600, 5):
+        act.observe([Observation(gid=4, feature=_unit(42))], t0 + i)
+    assert act.take_candidates() == []
