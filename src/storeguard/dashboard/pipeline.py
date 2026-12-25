@@ -966,6 +966,7 @@ class DetectionSession:
             if ctx.faces is not None:
                 ctx.faces.offer(cam, gid, frame, t.box, ts, keypoints=t.keypoints, phones=phones_seen)
             emp_id, name = ctx.activity.label(gid)
+            self._registry.mark_staff(gid, emp_id is not None or gid in likely)
             cashier = gid in watched and ctx.activity.is_cashier(gid)
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
             phone_for = (self._phone.holding_for(gid, ts)

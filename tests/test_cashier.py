@@ -148,7 +148,7 @@ def _session(monkeypatch, phones: bool, q: queue.Queue | None = None):
     ctx = StoreContext(IdentityRegistry())
     ctx.apply_config({"rules": {"phone_min": 0.0005, "idle_min": 100}})  # ~0.03 s phone limit
     # Blank frames look alike: keep the two people apart for the ReID registry.
-    monkeypatch.setattr(ctx.activity.gallery, "match", lambda f, ts=None: None)
+    monkeypatch.setattr(ctx.activity.gallery, "match", lambda f, ts=None, **kw: None)
     zone = Zone(ZONE, [(0.0, 0.4), (0.45, 0.4), (0.45, 1.0), (0.0, 1.0)])  # person 1's feet only
     s = DetectionSession("cam1", "rtsp://x/1", "Касса 2 верх", DetectorCfg(), loop=False,
                          zones=[zone], alert_queue=q, camera_id="cam-5", context=ctx)

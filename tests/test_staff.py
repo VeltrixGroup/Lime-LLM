@@ -125,13 +125,14 @@ def test_staff_are_not_visitors_and_get_time_split() -> None:
     g.load([{"id": "e7", "name": "Руслан М.", "embeddings": [feat.tolist()]}])
     act = StoreActivity(g)
     t0 = time.time()
-    for i in range(10):
-        act.observe([Observation(gid=1, feature=feat, phone=4 <= i < 8)], t0 + i)
+    for i in range(20):  # named at 10 s, when the second look agrees
+        act.observe([Observation(gid=1, feature=feat, phone=14 <= i < 18)], t0 + i)
+        assert (act.label(1)[0] == "e7") == (i >= 10)
     assert act.label(1) == ("e7", "Руслан М.")
     out = act.flush()
-    assert out["visitors"] == []
+    assert sum(r.get("entered", 0) for r in out["visitors"]) == 0
     (emp,) = out["employees"]
-    assert emp["employee_id"] == "e7" and emp["on_shift_s"] == 9.0 and emp["phone_s"] == 4.0
+    assert emp["employee_id"] == "e7" and emp["on_shift_s"] == 10.0 and emp["phone_s"] == 4.0
     assert emp["status"] == "В зале"
 
 
@@ -393,13 +394,15 @@ def test_staying_long_makes_staff_and_the_look_is_known_again(tmp_path, monkeypa
     assert act.is_likely_staff(4) and act.label(4) == (None, "")
     entered = sum(r.get("entered", 0) for r in act.flush()["visitors"])
     assert entered == -1  # the visitor counted before is taken back
-    # Later, a new id in the same clothes: «Сотрудник?» on the first look.
+    # Later, a new id in the same clothes: «Сотрудник?» after two looks.
     act.observe([Observation(gid=80, feature=look)], t0 + 3000)
+    act.observe([Observation(gid=80, feature=look)], t0 + 3010)
     assert act.is_likely_staff(80)
     # After a restart too.
     fresh = StoreActivity(StaffGallery())
     fresh.import_learned(json.loads(json.dumps(act.export_learned())), t0 + 4000)
     fresh.observe([Observation(gid=1, feature=look)], t0 + 4000)
+    fresh.observe([Observation(gid=1, feature=look)], t0 + 4010)
     assert fresh.is_likely_staff(1)
     # Somebody else, ten minutes: a customer.
     for i in range(0, 600, 5):
@@ -426,3 +429,125 @@ def test_still_objects_the_detector_learned_survive_a_restart(tmp_path, monkeypa
     [(_, box)] = fresh._static_boxes
     assert box == pytest.approx((620.0, 490.0, 685.0, 670.0), abs=0.5)
     assert again.static_for("CAM 04") == []
+
+
+def _alike(base: np.ndarray, sim: float, seed: int) -> np.ndarray:
+    """A look exactly ``sim`` like ``base``."""
+    other = _unit(seed)
+    other = other - float(other @ base) * base
+    other /= np.linalg.norm(other)
+    return (sim * base + np.sqrt(1 - sim * sim) * other).astype(np.float32)
+
+
+def test_one_picture_never_shows_one_employee_twice() -> None:
+    """CAM 02, 2026-12-25 15:43: three people in dark clothes were all
+    «Джаватханова Х.». Only the one whose face matched is."""
+    act = StoreActivity(StaffGallery())
+    dark = _unit(71)
+    people = [Observation(gid=g, feature=_alike(dark, 0.97, 80 + g), camera="CAM 02") for g in (1, 2, 3)]
+    t0 = 1_000_000.0
+    act.observe(people, t0)
+    act.set_staff(2, "e1", "Джаватханова Х.", t0)
+    for i in range(1, 120):
+        act.observe(people, t0 + i)
+        assert [act.label(g)[0] for g in (1, 2, 3)].count("e1") == 1
+    assert act.label(2) == ("e1", "Джаватханова Х.")
+    assert act.label(1) == act.label(3) == (None, "")
+
+
+def test_the_latest_face_wins_a_name_two_people_hold() -> None:
+    """A face taken for hers put her name on a customer; then her own face
+    matches next to them: the name moves, and the customer is a visitor."""
+    unnamed = []
+    act = StoreActivity(StaffGallery())
+    act.on_unnamed = unnamed.append
+    both = [Observation(gid=1, feature=_unit(72)), Observation(gid=2, feature=_unit(73))]
+    t0 = 1_000_000.0
+    act.observe(both, t0)
+    act.set_staff(1, "e1", "Джаватханова Х.", t0)
+    for i in range(1, 30):
+        act.observe(both, t0 + i)
+    act.set_staff(2, "e1", "Джаватханова Х.", t0 + 30)
+    for i in range(30, 40):
+        act.observe(both, t0 + i)
+    assert act.label(1) == (None, "") and act.label(2) == ("e1", "Джаватханова Х.")
+    assert unnamed == [1]  # FaceWatch looks at them again (the stop-list too)
+    assert sum(r.get("entered", 0) for r in act.flush()["visitors"]) == 1  # the customer counts again
+
+
+def test_an_employee_on_two_cameras_works_one_minute_a_minute() -> None:
+    """2026-12-25: 327 minutes on shift in 222."""
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    for g, cam in ((1, "CAM 02"), (2, "CAM 05")):
+        act.observe([Observation(gid=g, camera=cam)], t0)
+        act.set_staff(g, "e1", "Джаватханова Х.", t0)
+    for i in range(1, 61):
+        act.observe([Observation(gid=1, camera="CAM 02")], t0 + i)
+        act.observe([Observation(gid=2, camera="CAM 05")], t0 + i + 0.4)
+    [day] = act.flush()["employees"]
+    assert 59 <= day["on_shift_s"] <= 61
+
+
+def test_a_customer_in_similar_clothes_is_never_the_employee() -> None:
+    """Measured on the store's cameras: strangers in one picture are up to
+    ~0.8 alike. A 15-minute visit, checked every 10 s, never names them."""
+    act = StoreActivity(StaffGallery())
+    hers, t0 = _unit(74), 1_000_000.0
+    act.observe([Observation(gid=1, feature=hers)], t0)
+    act.set_staff(1, "e1", "Джаватханова Х.", t0)
+    act.observe([Observation(gid=1, feature=hers)], t0 + 1)
+    for i in range(0, 900, 5):
+        act.observe([Observation(gid=2, feature=_alike(hers, 0.76, 75), camera="CAM 05")], t0 + 100 + i)
+        assert act.label(2) == (None, "")
+    # One lookalike moment (half hidden, turned away) is not enough either.
+    act.observe([Observation(gid=3, feature=_alike(hers, 0.9, 76), camera="CAM 05")], t0 + 2000)
+    for i in range(1, 60):
+        act.observe([Observation(gid=3, feature=_alike(hers, 0.5, 83), camera="CAM 05")], t0 + 2000 + i)
+        assert act.label(3) == (None, "")
+
+
+def test_her_clothes_are_learned_only_right_after_her_face() -> None:
+    """Her id went to somebody else 5 minutes later: their clothes are not hers."""
+    act = StoreActivity(StaffGallery())
+    hers, other, t0 = _unit(77), _unit(78), 1_000_000.0
+    act.observe([Observation(gid=1, feature=hers)], t0)
+    act.set_staff(1, "e1", "Джаватханова Х.", t0)
+    for i in range(1, 60):
+        act.observe([Observation(gid=1, feature=hers)], t0 + i)
+    for i in range(300, 600):
+        act.observe([Observation(gid=1, feature=other)], t0 + i)
+    assert act.gallery.match(hers, t0 + 600)[0] == "e1"
+    assert act.gallery.match(other, t0 + 600) is None
+
+
+def test_a_customer_where_the_employee_just_was_does_not_take_her_name() -> None:
+    act = StoreActivity(StaffGallery())
+    hers, t0 = _unit(79), 1_000_000.0
+    for i in range(5):
+        act.observe([Observation(gid=1, feature=hers, camera="CAM 02", pos=(0.5, 0.5))], t0 + i)
+    act.set_staff(1, "e1", "Джаватханова Х.", t0 + 4)
+    act.observe([Observation(gid=1, feature=hers, camera="CAM 02", pos=(0.5, 0.5))], t0 + 5)
+    customer, again = _alike(hers, 0.55, 80), _alike(hers, 0.7, 81)
+    for i in range(8, 14):
+        act.observe([Observation(gid=2, feature=customer, camera="CAM 02", pos=(0.5, 0.5))], t0 + i)
+    assert act.label(2) == (None, "")
+    # She herself, her track lost for a moment, keeps it.
+    for i in range(14, 20):
+        act.observe([Observation(gid=3, feature=again, camera="CAM 02", pos=(0.52, 0.5))], t0 + i)
+    assert act.label(3) == ("e1", "Джаватханова Х.")
+
+
+def test_clothes_saved_by_the_old_rule_are_not_read() -> None:
+    """The store's file has other people's clothes under her name: a deploy
+    must not need anyone to delete it."""
+    look, now = _unit(82), 1_000_000.0
+    old = {"looks": {"e1": {"name": "Джаватханова Х.", "looks": [[now, look.tolist()]]}},
+           "staff_looks": [[now, look.tolist()]],
+           "spots": {"CAM 11": [{"x": 0.3, "y": 0.8, "used_s": 4000, "visits": 3, "last": now}]}}
+    act = StoreActivity(StaffGallery())
+    act.import_learned(old, now + 60)
+    for i in range(0, 60, 5):
+        act.observe([Observation(gid=1, feature=look)], now + 60 + i)
+    assert act.label(1) == (None, "") and not act.is_likely_staff(1)
+    assert act._cashier_spots["CAM 11"][0].confirmed  # the cashier's place stays known

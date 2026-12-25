@@ -471,7 +471,7 @@ class FaceWatch:
     Args:
         models: Shared :class:`FaceModels`, or a callable returning them once
             loaded (``None`` until then — offers are ignored meanwhile).
-        on_staff: ``(gid, employee_id, name, ts)``, when a face is an employee's.
+        on_staff: ``(gid, employee_id, name, ts)``, each time a face is an employee's.
         sync: Process offers in the caller's thread (tests).
     """
 
@@ -511,7 +511,17 @@ class FaceWatch:
             self._rebuild_staff()
 
     def _rebuild_staff(self) -> None:
-        """Employees' photos plus the faces learned for them (lock held)."""
+        """Employees' photos plus the faces learned for them (lock held).
+
+        A learned face must be like a photo the owner gave (or a card they
+        accepted), not only like another learned one: such chains drift. On
+        2026-12-25 four of one employee's five were 0.34-0.44 like her photo.
+        """
+        for i, _, vecs in self._staff_cfg:
+            if i in self._learned_faces:
+                own = _Gallery.build([(i, "", vecs)])
+                self._learned_faces[i] = [
+                    f for f in self._learned_faces[i] if (m := own.match(f)) is not None and m[2] >= LEARN_FACE_SIM]
         self._staff = _Gallery.build(
             [(i, n, vecs + self._learned_faces.get(i, [])) for i, n, vecs in self._staff_cfg]
         )
@@ -695,9 +705,9 @@ class FaceWatch:
                 p.recent.append(staff_hit[0] if sure else None)
             if staff_hit is not None and staff_hit[2] >= LEARN_FACE_SIM and q >= LEARN_FACE_QUALITY:
                 self._learn_face(staff_hit[0], emb)
-            if staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD and p.staff_id != staff_hit[0]:
+            if staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD:
                 p.staff_id = staff_hit[0]
-                new_staff = staff_hit
+                new_staff = staff_hit  # told every time: it is them now, in these clothes
             if (
                 stop_hit is not None
                 and stop_hit[2] >= STOPLIST_THRESHOLD
@@ -729,11 +739,20 @@ class FaceWatch:
                 return
             if p.staff_id is None and sum(1 for e in p.recent if e == hit[0]) >= STAFF_VOTES:
                 p.staff_id = hit[0]
+            if p.staff_id == hit[0]:
                 named = hit
             if p.staff_id == hit[0] and hit[2] >= LEARN_FACE_SIM and q >= LEARN_FACE_QUALITY:
                 self._learn_face(hit[0], emb)
         if named is not None and self.on_staff is not None:
             self.on_staff(gid, named[0], named[1], ts)
+
+    def unname(self, gid: int) -> None:
+        """``gid`` is not the employee they were taken for: look again."""
+        with self._lock:
+            p = self._people.get(gid)
+            if p is not None:
+                p.staff_id = None
+                p.recent.clear()
 
     def _forget(self, ts: float) -> None:
         if len(self._people) < 300:

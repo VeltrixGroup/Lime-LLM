@@ -707,3 +707,22 @@ def test_extra_shots_wait_while_the_face_worker_is_behind() -> None:
         watch._queue.put_nowait(None)  # offers waiting
     _not_their_best(watch, models, 4, [ANVAR] * 3)
     assert len(calls) == 1  # the best shot only
+
+
+def test_a_learned_face_does_not_teach_the_next_one() -> None:
+    """Each face like the one learned before it, the last no longer like the
+    owner's photo: 2026-12-25, four of one employee's five were 0.34-0.44."""
+    watch, models = _staff_watch()
+    first = _near(ANVAR, 50, 0.9)
+    second = _near(first, 53, 1.1)  # like the first, not enough like the photo
+    assert float(second @ first) >= F.LEARN_FACE_SIM > float(second @ ANVAR)
+    models.detector.next = [_face(90)]
+    for gid, v in ((5, first), (6, second)):
+        models.embedder.vec = v
+        watch.offer("Касса", gid, FRAME, BOX, ts=1.0)
+    assert len(watch.export_learned()["emp-1"]) == 1
+    # Chains saved by an older version go away as soon as the photos load.
+    again, _ = _watch()
+    again.import_learned({"emp-1": [first.tolist(), second.tolist()]})
+    again.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    assert len(again.export_learned()["emp-1"]) == 1
