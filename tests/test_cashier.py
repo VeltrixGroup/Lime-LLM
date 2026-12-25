@@ -315,3 +315,35 @@ def test_cashier_spots_do_not_pile_up() -> None:
     # A customer passing the oldest place no longer counts as the cashier.
     _keep(act, 9, int(SPOT_AFTER_SEC) + 5, t + 200, pos=(0.2, 0.9))
     assert not act.is_cashier(9)
+
+
+class _RegisterScored(_Register):
+    """A detector that gives phone scores: one pass serves phones and faces."""
+
+    def detect_phones_scored(self, frame, conf):
+        rows = [(15.0, 30.0, 20.0, 35.0, 0.9), (65.0, 30.0, 70.0, 35.0, 0.9)] if self.phones else []
+        return [r for r in rows if r[4] >= conf]
+
+
+def test_phones_with_scores_still_alert_and_feed_the_face_check(monkeypatch) -> None:
+    q: queue.Queue = queue.Queue()
+    s, _ = _session(monkeypatch, phones=True, q=q)
+    monkeypatch.setattr(pipeline, "PersonTracker", _RegisterScored)
+    s.start()
+    ev = q.get(timeout=5)[0]
+    seen = [b for _, boxes in s._phones_seen for b in boxes]
+    s.stop()
+    assert ev.kind == "on_phone" and ev.track_id == 1
+    assert (15.0, 30.0, 20.0, 35.0) in seen  # faces on it are a video
+
+
+def test_a_phone_like_thing_on_the_counter_raises_no_alert(monkeypatch) -> None:
+    """The card terminal under the cashier's arm (CAM 11): learned, ignored."""
+    q: queue.Queue = queue.Queue()
+    s, _ = _session(monkeypatch, phones=True, q=q)
+    monkeypatch.setattr(pipeline, "PersonTracker", _RegisterScored)
+    monkeypatch.setattr(pipeline.PhoneFixtures, "fixed", lambda self, b: True)
+    s.start()
+    with pytest.raises(queue.Empty):
+        q.get(timeout=1.0)
+    s.stop()
