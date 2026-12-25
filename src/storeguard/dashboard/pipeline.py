@@ -35,7 +35,7 @@ from storeguard.hard_frames import HardFrameCollector
 from storeguard.reid import CameraIdentities, IdentityRegistry
 from storeguard.scenarios.exit_no_pay import ExitNoPayScenario
 from storeguard.scenarios.idle import IdleScenario
-from storeguard.scenarios.phone import PhoneScenario
+from storeguard.scenarios.phone import PhoneFixtures, PhoneScenario
 from storeguard.staff import Observation, zone_kind
 from storeguard.stream import VideoStream, min_frame_gap
 from storeguard.types import Event, Track
@@ -513,6 +513,9 @@ class DetectionSession:
         #: one is a video, not the person (faces.on_head).
         self._phones_seen: deque[tuple[float, list]] = deque()
         self._phone_ts = 0.0
+        #: Card terminal & co. on this camera: phone-like, never in a hand.
+        self._fixtures = PhoneFixtures()
+        self._people_now: list = []
         self._idle = IdleScenario(filename)
         #: Per-frame overlay data for the cabinet's live view (drawn client-side).
         self._meta: dict = {"people": [], "counts": {"all": 0, "staff": 0, "visitors": 0}}
@@ -870,14 +873,17 @@ class DetectionSession:
 
     def _phones_also_for_faces(self, scored):
         """The "on the phone" detector, run once at the lower PHONE_CONF: its
-        sure phones go to the phone check, all of them to the face check."""
+        sure phones go to the phone check, all of them to the face check and
+        to learning what stays put on the counter (PhoneFixtures)."""
         cfg = getattr(self._tracker, "cfg", None) or self.detector_cfg
 
         def detect(frame: np.ndarray) -> list[tuple[float, float, float, float]]:
             held = float(cfg.phone_conf)
             rows = scored(frame, min(PHONE_CONF, held))
-            self._phones_seen.append((self._phone_ts, [r[:4] for r in rows]))
-            return [r[:4] for r in rows if r[4] >= held]
+            boxes = [r[:4] for r in rows]
+            self._phones_seen.append((self._phone_ts, boxes))
+            self._fixtures.update(boxes, self._people_now, self._phone_ts)
+            return [r[:4] for r in rows if r[4] >= held and not self._fixtures.fixed(r[:4])]
 
         return detect
 
@@ -912,6 +918,7 @@ class DetectionSession:
         if self._phone is not None and staff_tracks:
             self._phone.phone_sec = ctx.phone_sec
             self._phone_ts = ts
+            self._people_now = [t.box for t in tracks]
             phone_events = self._phone.update(frame, staff_tracks, ts)
         while self._phones_seen and ts - self._phones_seen[0][0] > PHONE_MEMORY_SEC:
             self._phones_seen.popleft()
@@ -1088,6 +1095,7 @@ class DetectionSession:
             elif detect_phones is not None:
                 self._phone = PhoneScenario(self.filename, detect_phones)
             self._phones_seen.clear()
+            self._fixtures = PhoneFixtures()
             self._payment.reset()
             self._exit_scenario.reset()
             with self._lock:

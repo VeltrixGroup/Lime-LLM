@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from storeguard.scenarios.idle import IdleScenario
-from storeguard.scenarios.phone import PhoneScenario
+from storeguard.scenarios.phone import FIXED_STILL_SEC, PhoneFixtures, PhoneScenario
 from storeguard.types import Track
 
 _FRAME = np.zeros((100, 100, 3), dtype=np.uint8)  # move_thresh ≈ 5.66 px
@@ -116,3 +116,47 @@ def test_phone_ignored_when_not_held() -> None:
     sc = PhoneScenario("cam", _detector_returning([(80.0, 80.0, 90.0, 90.0)]), phone_sec=1.0)
     sc.update(_FRAME, [_PERSON], 0.0)
     assert sc.update(_FRAME, [_PERSON], 5.0) == []
+
+
+# ---------- things on the counter that look like a phone ----------
+
+# CAM 11 (2026-12-25), 960 px: the card terminal on the counter, found as a
+# "cell phone" in every frame (0.23-0.44); the cashier sitting next to it.
+TERMINAL = (460.0, 180.0, 566.0, 220.0)
+CASHIER = (140.0, 226.0, 426.0, 486.0)
+REACHING = (140.0, 170.0, 600.0, 486.0)  # an arm over the counter
+
+
+def test_the_card_terminal_is_learned_and_is_no_phone_in_a_hand() -> None:
+    fx = PhoneFixtures()
+    t = 0.0
+    while t < FIXED_STILL_SEC + 5:
+        jitter = (t % 3) - 1  # a box a pixel or two off each time
+        fx.update([(TERMINAL[0] + jitter, TERMINAL[1], TERMINAL[2] + jitter, TERMINAL[3])], [CASHIER], t)
+        t += 1
+    # The cashier reaches over it: in his box, but it is the terminal.
+    fx.update([TERMINAL], [REACHING], t)
+    assert fx.fixed(TERMINAL)
+    # A phone elsewhere (in his hands) still counts.
+    assert not fx.fixed((250.0, 230.0, 280.0, 290.0))
+
+
+def test_a_phone_held_still_for_minutes_stays_a_phone() -> None:
+    """Held steady over the counter, watching a video: the same place every
+    frame, but always in its holder's box (a 5-minute alert must come)."""
+    fx = PhoneFixtures()
+    phone = (250.0, 230.0, 280.0, 290.0)
+    for t in range(0, 300):
+        fx.update([phone], [CASHIER], float(t))
+    assert not fx.fixed(phone)
+
+
+def test_seen_far_from_everybody_for_a_minute_is_a_thing_on_the_counter() -> None:
+    fx = PhoneFixtures()
+    far = (800.0, 60.0, 840.0, 100.0)
+    for t in range(0, 20, 3):  # 7 times within 20 s: a holder missed for a moment
+        fx.update([far], [CASHIER], float(t))
+    assert not fx.fixed(far)
+    for t in range(20, 90, 10):
+        fx.update([far], [CASHIER], float(t))
+    assert fx.fixed(far)
