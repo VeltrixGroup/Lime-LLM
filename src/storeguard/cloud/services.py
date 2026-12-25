@@ -632,6 +632,13 @@ def record_candidate(db: Session, tenant_id: str, payload: dict[str, Any]) -> St
         crop_bytes = base64.b64decode(crop, validate=True) if crop else None
     except ValueError:  # binascii.Error: a broken crop must not lose the candidate
         crop_bytes = None
+    face_vec, face = payload.get("face_embedding"), payload.get("face_jpeg_b64")
+    try:
+        face_bytes = base64.b64decode(face, validate=True) if face else None
+    except ValueError:
+        face_bytes = None
+    if not face_vec or not face_bytes:
+        face_vec = face_bytes = None
     cand = db.scalar(
         select(StaffCandidate).where(
             StaffCandidate.tenant_id == tenant_id, StaffCandidate.person_id == person_id
@@ -647,6 +654,8 @@ def record_candidate(db: Session, tenant_id: str, payload: dict[str, Any]) -> St
             embedding=list(payload["embedding"]),
             crop_jpeg=crop_bytes,
             seen_count=int(payload.get("seen_count", 1) or 1),
+            face_embedding=list(face_vec) if face_vec else None,
+            face_jpeg=face_bytes,
         )
         db.add(cand)
     else:
@@ -657,6 +666,8 @@ def record_candidate(db: Session, tenant_id: str, payload: dict[str, Any]) -> St
             cand.embedding = list(payload["embedding"])
         if payload.get("zone"):
             cand.zone = str(payload["zone"])[:120]
+        if face_vec:
+            cand.face_embedding, cand.face_jpeg = list(face_vec), face_bytes
     db.commit()
     return cand
 

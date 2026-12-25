@@ -28,6 +28,7 @@ import os
 import queue
 import threading
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,6 +105,21 @@ LEARN_FACE_QUALITY = 0.6
 #: ...only when unlike those they have (a new angle), at most this many.
 LEARN_FACE_DISTINCT = 0.85
 LEARN_FACE_MAX = 10
+#: Not only a person's best shot is compared with the employees: from a
+#: ceiling camera one shot in ten is clear enough to tell who it is, and the
+#: best-looking one is often not that one. 2026-12-25, all 16 cameras: two
+#: shots of one person seconds apart were 0.22-0.40 alike (median), the best
+#: tenth 0.6+; matching the best shot only, 2 of 11 employees were named.
+#: Other clear shots are checked at most this often per person (an embedding
+#: takes ~180 ms on the store PC's CPU)...
+EXTRA_CHECK_EVERY_SEC = 2.0
+#: ...and they name an employee only when this many of the person's last
+#: STAFF_WINDOW clear shots agree: a customer's one lookalike shot must not
+#: make them staff (staff skip the exit check).
+STAFF_VOTES = 4
+STAFF_WINDOW = 20
+#: Extra checks wait while this many offers are queued (the queue holds 48).
+EXTRA_MAX_BACKLOG = 8
 #: People unseen this long are forgotten (their best shot goes with them).
 FORGET_AFTER_SEC = 900.0
 #: A stop-list person raises one alert per this many seconds at most.
@@ -410,6 +426,9 @@ class _Person:
     last_seen: float = 0.0
     best: FaceShot | None = None
     staff_id: str | None = None
+    #: Whose face each of the last clear shots was (employee id or None).
+    recent: deque = field(default_factory=lambda: deque(maxlen=STAFF_WINDOW))
+    last_extra: float = -1e9
     stop_alerted: dict = field(default_factory=dict)  # entry id -> ts
     #: Callbacks wanting a better face later (incidents raised before one).
     watchers: list = field(default_factory=list)  # [(until_ts, callback)]
@@ -636,7 +655,23 @@ class FaceWatch:
         with self._lock:
             p = self._people.setdefault(gid, _Person())
             if p.best is not None and q < p.best.quality * IMPROVE_BY:
-                return
+                # Not their best shot, but maybe the one that shows who it is.
+                extra = (
+                    width >= MIN_EMBED_PX and q >= MATCH_MIN_QUALITY and len(self._staff.bank)
+                    and ts - p.last_extra >= EXTRA_CHECK_EVERY_SEC
+                    and (p.staff_id is None or q >= LEARN_FACE_QUALITY)
+                    # Behind with the offers: best shots (incident photos,
+                    # the stop-list) first.
+                    and self._queue.qsize() < EXTRA_MAX_BACKLOG
+                )
+                if extra:
+                    p.last_extra = ts
+            else:
+                extra = None
+        if extra is not None:
+            if extra:
+                self._check_staff(gid, models.embedder.embed(align(head, face.landmarks)), q, ts)
+            return
         jpeg = _face_jpeg(head, face)
         if jpeg is None:
             return
@@ -655,6 +690,9 @@ class FaceWatch:
             staff_hit = self._staff.match(emb) if clear else None
             stop_hit = self._stop.match(emb) if clear else None
             new_staff = None
+            if clear:
+                sure = staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD
+                p.recent.append(staff_hit[0] if sure else None)
             if staff_hit is not None and staff_hit[2] >= LEARN_FACE_SIM and q >= LEARN_FACE_QUALITY:
                 self._learn_face(staff_hit[0], emb)
             if staff_hit is not None and staff_hit[2] >= STAFF_FACE_THRESHOLD and p.staff_id != staff_hit[0]:
@@ -676,6 +714,26 @@ class FaceWatch:
                 cb(shot)
             except Exception as exc:  # noqa: BLE001
                 _console.log(f"[yellow]Faces: incident face update failed: {exc}[/yellow]")
+
+    def _check_staff(self, gid: int, emb: np.ndarray, q: float, ts: float) -> None:
+        """A clear shot that is not the person's best: whose face is it?"""
+        named = None
+        with self._lock:
+            p = self._people.get(gid)
+            if p is None:
+                return
+            hit = self._staff.match(emb)
+            sure = hit is not None and hit[2] >= STAFF_FACE_THRESHOLD
+            p.recent.append(hit[0] if sure else None)
+            if not sure:
+                return
+            if p.staff_id is None and sum(1 for e in p.recent if e == hit[0]) >= STAFF_VOTES:
+                p.staff_id = hit[0]
+                named = hit
+            if p.staff_id == hit[0] and hit[2] >= LEARN_FACE_SIM and q >= LEARN_FACE_QUALITY:
+                self._learn_face(hit[0], emb)
+        if named is not None and self.on_staff is not None:
+            self.on_staff(gid, named[0], named[1], ts)
 
     def _forget(self, ts: float) -> None:
         if len(self._people) < 300:

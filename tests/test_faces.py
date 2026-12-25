@@ -601,3 +601,109 @@ def test_learned_faces_survive_a_restart() -> None:
     again.import_learned(saved)
     again.load(cfg)
     assert len(again._staff.bank) == 2
+
+
+# ------------------------------------------- every clear shot, camera faces
+
+def _staff_watch(**kw):
+    watch, models = _watch(**kw)
+    watch.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    return watch, models
+
+
+def _not_their_best(watch, models, gid: int, vecs, t0: float = 10.0) -> float:
+    """A good first shot (a stranger's vector), then clear but worse shots
+    with ``vecs``, 2 s apart. Returns the last ts."""
+    models.detector.next = [_face(60, yaw=0.05)]  # 0.72: below GOOD_ENOUGH, offers every 0.5 s
+    models.embedder.vec = STRANGER
+    watch.offer("Зал", gid, FRAME, BOX, ts=t0)
+    models.detector.next = [_face(40, yaw=0.15)]  # 0.38: clear, not a new best
+    ts = t0
+    for v in vecs:
+        ts += F.EXTRA_CHECK_EVERY_SEC
+        models.embedder.vec = v
+        watch.offer("Зал", gid, FRAME, BOX, ts=ts)
+    return ts
+
+
+def test_an_employee_is_named_by_clear_shots_that_are_not_their_best() -> None:
+    """2026-12-25: only each person's best-looking shot was compared, and from
+    a ceiling camera that is often not the one that shows who it is: 2 of 11
+    employees were ever named. Other clear shots count, four agreeing."""
+    hits = []
+    watch, models = _staff_watch(on_staff=lambda gid, eid, name, ts: hits.append((gid, eid)))
+    ts = _not_their_best(watch, models, 5, [ANVAR, STRANGER, ANVAR, ANVAR])
+    assert hits == []  # three of theirs: not yet
+    models.embedder.vec = ANVAR
+    watch.offer("Зал", 5, FRAME, BOX, ts=ts + F.EXTRA_CHECK_EVERY_SEC)
+    assert hits == [(5, "emp-1")]
+
+
+def test_a_customers_occasional_lookalike_shot_never_names_them() -> None:
+    hits = []
+    watch, models = _staff_watch(on_staff=lambda gid, eid, name, ts: hits.append((gid, eid)))
+    # Three lookalike shots in every twenty, for a long visit.
+    vecs = [ANVAR if i % 7 == 0 else STRANGER for i in range(140)]
+    _not_their_best(watch, models, 9, vecs)
+    assert hits == []
+    assert max(sum(v is ANVAR for v in vecs[i:i + 20]) for i in range(len(vecs) - 19)) == 3
+
+
+def test_extra_shots_are_checked_at_most_every_two_seconds_and_only_with_employees() -> None:
+    watch, models = _watch()  # nobody to compare with
+    calls = []
+    embed = models.embedder.embed
+    models.embedder.embed = lambda img: calls.append(1) or embed(img)
+    _not_their_best(watch, models, 3, [ANVAR] * 5)
+    assert len(calls) == 1  # the best shot only
+    watch.load({"employees": [{"id": "emp-1", "name": "Анвар", "embeddings": [ANVAR.tolist()]}]})
+    calls.clear()
+    models.detector.next = [_face(45, yaw=0.1)]
+    for i in range(10):  # every 0.5 s for 5 s
+        watch.offer("Зал", 3, FRAME, BOX, ts=100.0 + 0.5 * i)
+    assert len(calls) == 3  # at 100, 102, 104
+
+
+def test_a_new_face_card_carries_their_camera_face_and_accepting_it_teaches_the_cameras(app, owner) -> None:
+    """The owner's photo vs the ceiling cameras: 0.14 alike (2026-12-25). Their
+    face as the cameras see it, from the «Новые лица» card, matches far better."""
+    ctx = StoreContext(IdentityRegistry())
+    ctx.faces = F.FaceWatch(_Models(), sync=True)
+    ctx.faces.models.detector.next = [_face(80)]
+    ctx.faces.models.embedder.vec = ANVAR
+    ctx.faces.offer("Касса", 7, FRAME, BOX, ts=1.0)
+    face = ctx._candidate_face(7)
+    assert face["face_embedding"] == pytest.approx(ANVAR.tolist(), abs=1e-5)
+    assert ctx._candidate_face(8) == {}  # no face seen: the card goes without
+    ctx.faces.models.detector.next = [_face(25, yaw=0.3)]  # small and turned
+    ctx.faces.offer("Касса", 9, FRAME, BOX, ts=1.0)
+    assert ctx.faces.best(9) is not None and ctx._candidate_face(9) == {}
+
+    ag = _agent(owner, app)
+    res = ag.post("/api/agent/candidates", json={
+        "person_id": "run-7", "zone": "Долго в магазине (20+ мин)", "embedding": STRANGER.tolist(),
+        "crop_jpeg_b64": _b64(_jpeg()), **face})
+    assert res.status_code in (200, 201), res.text
+    emp = owner.post("/api/employees", json={"name": "Анвар", "position": "Кассир"}).json()
+    [card] = owner.get("/api/employees/candidates").json()["items"]
+    owner.post(f"/api/employees/candidates/{card['id']}/accept", json={"employee_id": emp["id"]})
+    assert len(owner.get(f"/api/employees/{emp['id']}/faces").json()["items"]) == 1
+    [cfg] = ag.get("/api/agent/config").json()["faces"]["employees"]
+    assert cfg["id"] == emp["id"] and cfg["embeddings"][0] == pytest.approx(ANVAR.tolist(), abs=1e-5)
+    # A card without a face is accepted as before (the look only).
+    ag.post("/api/agent/candidates", json={"person_id": "run-8", "zone": "Склад", "embedding": STRANGER.tolist()})
+    [card] = owner.get("/api/employees/candidates").json()["items"]
+    assert owner.post(f"/api/employees/candidates/{card['id']}/accept",
+                      json={"employee_id": emp["id"]}).status_code == 200
+    assert len(owner.get(f"/api/employees/{emp['id']}/faces").json()["items"]) == 1
+
+
+def test_extra_shots_wait_while_the_face_worker_is_behind() -> None:
+    watch, models = _staff_watch()
+    calls = []
+    embed = models.embedder.embed
+    models.embedder.embed = lambda img: calls.append(1) or embed(img)
+    for _ in range(F.EXTRA_MAX_BACKLOG):
+        watch._queue.put_nowait(None)  # offers waiting
+    _not_their_best(watch, models, 4, [ANVAR] * 3)
+    assert len(calls) == 1  # the best shot only

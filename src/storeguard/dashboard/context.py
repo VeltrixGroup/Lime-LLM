@@ -171,6 +171,21 @@ class StoreContext:
         except Exception as exc:  # noqa: BLE001 - start fresh rather than not at all
             _console.log(f"[yellow]store: learned state not loaded: {exc}[/yellow]")
 
+    def _candidate_face(self, gid: int | None) -> dict[str, Any]:
+        """The person's best clear face from the cameras, if any: accepting the
+        card makes it one of the employee's faces, so the cameras compare
+        their shots with a shot like theirs, not only with an uploaded photo
+        (seen from above, small: 0.14 like it, 2026-12-25)."""
+        if self.faces is None or gid is None:
+            return {}
+        shot = self.faces.best(gid)
+        if shot is None or shot.embedding is None or shot.quality < faces.MATCH_MIN_QUALITY:
+            return {}
+        return {
+            "face_embedding": [round(float(x), 6) for x in shot.embedding],
+            "face_jpeg_b64": base64.b64encode(shot.jpeg).decode("ascii"),
+        }
+
     def remember_static(self, camera: str, boxes: list[list[float]]) -> None:
         """The detector's still objects on ``camera`` now (frame fractions)."""
         now = round(time.time(), 1)
@@ -319,12 +334,14 @@ class StoreContext:
             self.activity.requeue(payload)  # don't lose this window
         for cand in self.activity.take_candidates():
             crop = cand["crop"]
+            payload = {
+                "person_id": cand["person_id"], "zone": cand["zone"],
+                "embedding": cand["embedding"],
+                "crop_jpeg_b64": base64.b64encode(crop).decode("ascii") if crop else None,
+            }
+            payload.update(self._candidate_face(cand.get("gid")))
             try:
-                self.port.push_candidate({
-                    "person_id": cand["person_id"], "zone": cand["zone"],
-                    "embedding": cand["embedding"],
-                    "crop_jpeg_b64": base64.b64encode(crop).decode("ascii") if crop else None,
-                })
+                self.port.push_candidate(payload)
             except Exception as exc:  # noqa: BLE001
                 _console.log(f"[yellow]store sync: candidate push failed, will retry: {exc}[/yellow]")
                 self.activity.requeue_candidate(cand)

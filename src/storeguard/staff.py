@@ -727,6 +727,7 @@ class StoreActivity:
                 # the cloud keys candidates by this, and treated a
                 # new person "3" as the old, already decided "3".
                 "person_id": f"{self.run_id}-{v.gid}",
+                "gid": v.gid,  # for their face (StoreContext adds it)
                 "zone": v.staff_zone,
                 "embedding": [float(x) for x in v.feature],
                 "crop": v.best_crop,
