@@ -28,6 +28,8 @@ class CandidateIn(BaseModel):
     embedding: list[float] = Field(min_length=8, max_length=4096)
     crop_jpeg_b64: str | None = Field(default=None, max_length=2_000_000)
     seen_count: int = Field(default=1, ge=1, le=10_000)
+    face_embedding: list[float] | None = Field(default=None, min_length=8, max_length=4096)
+    face_jpeg_b64: str | None = Field(default=None, max_length=500_000)
 
 
 class CheckoutIn(BaseModel):

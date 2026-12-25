@@ -623,6 +623,10 @@ class StaffCandidate(Base):
     seen_count: Mapped[int] = mapped_column(default=1, nullable=False)
     embedding: Mapped[list] = mapped_column(JSON, nullable=False)
     crop_jpeg: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    #: Their best clear face from the cameras: accepted, it becomes one of
+    #: the employee's faces.
+    face_embedding: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    face_jpeg: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     status: Mapped[str] = mapped_column(
         String(12), default=CANDIDATE_PENDING, index=True, nullable=False
     )

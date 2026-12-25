@@ -43,6 +43,7 @@ from storeguard.cloud.models import (
     ROLE_OWNER,
     Camera,
     Employee,
+    EmployeeFace,
     EmployeeSample,
     EmployeeStat,
     Event,
@@ -893,6 +894,9 @@ def build_panel_router(public_base_url: str) -> APIRouter:  # noqa: C901 - one r
             db.add(emp)
             db.flush()
         db.add(EmployeeSample(employee_id=emp.id, embedding=c.embedding, crop_jpeg=c.crop_jpeg))
+        if c.face_embedding and c.face_jpeg:
+            # Their face as the cameras see it: recognised by it from now on.
+            db.add(EmployeeFace(employee_id=emp.id, embedding=c.face_embedding, photo_jpeg=c.face_jpeg))
         c.status = CANDIDATE_ACCEPTED
         db.commit()
         return {"employee_id": emp.id, "name": emp.name}
