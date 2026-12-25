@@ -146,3 +146,19 @@ def test_settled_tracks_are_refreshed_together_in_one_call() -> None:
     for i in range(frames):
         cam.update(_FRAME, tracks, 10.0 + i)
     assert calls == [3] * (frames // cam.refresh_every)
+
+
+def test_an_employees_id_goes_only_to_someone_very_alike() -> None:
+    """The id carries the name: a stranger 0.7 alike used to get both."""
+    reg = IdentityRegistry(threshold=0.6)
+    a = np.zeros(8, np.float32)
+    a[0] = 1.0
+    near = np.zeros(8, np.float32)
+    near[:2] = 0.7, np.sqrt(1 - 0.49)
+    gid = reg.match(a, 0.0, exclude=set())
+    reg.observe(gid, a, 0.0)
+    reg.mark_staff(gid, True)
+    assert reg.match(near, 1.0, exclude=set()) != gid
+    assert reg.match(a, 1.0, exclude=set()) == gid
+    reg.mark_staff(gid, False)  # not an employee after all
+    assert reg.match(near, 2.0, exclude=set()) == gid

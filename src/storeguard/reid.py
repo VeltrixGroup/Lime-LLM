@@ -40,6 +40,12 @@ Encoder = Callable[[np.ndarray, list[tuple[float, float, float, float]]], list[n
 #: people in dark jackets easily score 0.8 — so they need a stricter bar.
 HISTOGRAM_THRESHOLD = 0.9
 
+#: An employee's id goes only to someone this alike: at the usual 0.6, 12 % of
+#: strangers are (measured 2026-12-25), and the id carries the name and spares
+#: them the exit check. An employee it misses is recognised again by their
+#: face or clothes (staff.STAFF_THRESHOLD).
+STAFF_ID_THRESHOLD = 0.8
+
 
 @dataclass
 class _Identity:
@@ -47,6 +53,8 @@ class _Identity:
     bank: deque = field(default_factory=lambda: deque(maxlen=24))
     last_seen: float = 0.0
     paid: bool = False
+    #: Shown as an employee («Сотрудник?» too).
+    staff: bool = False
     #: Seconds at the shelves, summed over every camera of the store.
     shelf_sec: float = 0.0
     #: A checkout was already reported for this person (POS cross-check).
@@ -95,6 +103,8 @@ class IdentityRegistry:
                     if ident.gid in exclude or ident.gid == current or not ident.bank:
                         continue
                     sim = self._similarity(ident, feature)
+                    if ident.staff and sim < STAFF_ID_THRESHOLD:
+                        continue
                     if sim >= best_sim:
                         best, best_sim = ident.gid, sim
             if best is not None:
@@ -126,6 +136,11 @@ class IdentityRegistry:
             if ident is None or not ident.bank:
                 return None
             return _mean_feature(list(ident.bank))
+
+    def mark_staff(self, gid: int, staff: bool) -> None:
+        with self._lock:
+            if gid in self._ids:
+                self._ids[gid].staff = staff
 
     def mark_paid(self, gid: int) -> None:
         with self._lock:

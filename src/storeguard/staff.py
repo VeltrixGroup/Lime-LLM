@@ -22,13 +22,20 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import numpy as np
 
-#: Cosine similarity at which an identity is recognised as an employee.
-STAFF_THRESHOLD = 0.62
+#: Appearance (clothes) similarity at which an identity is recognised as an
+#: employee, LOOK_CHECKS checks in a row. Measured on the store's cameras,
+#: 2026-12-25: 99 people, 166 comparisons of two people seen in one picture
+#: (so surely different). At 0.62, one check, 6.6 % of them passed for each
+#: other over a visit, and customers in dark clothes became one employee
+#: (staff skip the exit check). At 0.8 twice running: none.
+STAFF_THRESHOLD = 0.8
+LOOK_CHECKS = 2
 #: Re-check an identity against the gallery this often (seconds).
 RECHECK_SEC = 10.0
 #: A person recognised by face lends their look (ReID appearance) to the
@@ -38,6 +45,9 @@ LEARNED_TTL_SEC = 12 * 3600.0
 #: Up to this many looks per employee, each this different from the others.
 LEARNED_MAX = 20
 LEARNED_DISTINCT = 0.9
+#: Only the clothes worn this soon after their face matched are learned: later
+#: the id may be somebody else's.
+FACE_FRESH_SEC = 60.0
 #: A visitor counts as "entered" after being seen this long (filters flicker).
 ENTER_AFTER_SEC = 3.0
 #: An identity unseen this long has left the store; its visit is closed.
@@ -52,6 +62,9 @@ REJOIN_DIST = 0.25
 #: Appearance similarity needed for that (looser than re-id: the place and
 #: time already narrow it down to one or two candidates).
 REJOIN_SIM = 0.45
+#: ...and to carry on an employee's name (or «Сотрудник?»): 2 s after a break
+#: 91 % of people are this alike to themselves, 5 % of strangers.
+REJOIN_STAFF_SIM = 0.62
 
 #: Unknown person this long (cumulative) in staff zones -> staff candidate.
 CANDIDATE_AFTER_SEC = 30.0
@@ -65,11 +78,8 @@ LONG_STAY_SAME = 0.8
 #: Someone in the store LONG_STAY_SEC is shown «Сотрудник?» (customers come
 #: and go; an employee nobody named yet stays: CAM 01 sweeping outside, CAM 04
 #: in the back room, 2026-12-25) and their look is kept for the day, so the
-#: same clothes are «Сотрудник?» at once after a new id or a restart. Only a
-#: label: no alerts, not in employee time. Their look must be this alike —
-#: stricter than STAFF_THRESHOLD, nobody confirmed these.
-STAFF_LOOK_SAME = 0.7
-STAFF_LOOKS_MAX = 100
+#: same clothes are «Сотрудник?» again after a new id or a restart (the rule
+#: of STAFF_THRESHOLD). Only a label: no alerts, not in employee time.
 #: This long (cumulative) at the cashier's spot behind the register -> the
 #: person is the cashier for the rest of their visit (a customer leaning over
 #: the counter for a moment is not).
@@ -203,7 +213,21 @@ class StaffGallery:
                 looks = (looks + [(ts, f)])[-LEARNED_MAX:]
             self._learned[employee_id] = (name, looks)
 
-    def match(self, feature: np.ndarray | None, ts: float | None = None) -> tuple[str, str, float] | None:
+    def unlearn(self, employee_id: str, feature: np.ndarray) -> None:
+        """``feature`` is somebody else for sure: drop the learned looks that
+        took them for this employee."""
+        f = feature / max(float(np.linalg.norm(feature)), 1e-12)
+        with self._lock:
+            name, looks = self._learned.get(employee_id, ("", []))
+            kept = [(t, v) for t, v in looks if v.shape != f.shape or float(v @ f) < self.threshold]
+            if kept:
+                self._learned[employee_id] = (name, kept)
+            else:
+                self._learned.pop(employee_id, None)
+
+    def match(
+        self, feature: np.ndarray | None, ts: float | None = None, exclude: set | frozenset = frozenset(),
+    ) -> tuple[str, str, float] | None:
         """Best employee ``(id, name, similarity)`` above the threshold, else ``None``.
 
         Compares with the samples the owner confirmed and, until they expire
@@ -220,7 +244,7 @@ class StaffGallery:
                         banks.append((emp_id, name, np.stack(fresh)))
             best = None
             for emp_id, name, bank in banks:
-                if bank.shape[1] != feature.shape[0]:
+                if emp_id in exclude or bank.shape[1] != feature.shape[0]:
                     continue
                 sims = bank @ feature
                 k = min(3, len(sims))
@@ -258,6 +282,14 @@ class Visit:
     staff_name: str = ""
     #: Recognised by face: appearance re-checks don't change it any more.
     by_face: bool = False
+    #: When their face last matched, and how sure their clothes were (0..1).
+    face_at: float = -1e9
+    look_sim: float = 0.0
+    #: Whose clothes the last checks agreed on, and how many in a row.
+    look_of: str | None = None
+    look_hits: int = 0
+    #: Employees this person is proven not to be (both were in one picture).
+    not_them: set = field(default_factory=set)
     checked_at: float = -1e9
     learned_at: float = -1e9
     entered: bool = False
@@ -361,12 +393,17 @@ class StoreActivity:
         #: id comes back (out of sight for a while, another camera), the face
         #: that recognised them is not looked at again.
         self._known: dict[int, tuple[str, str, bool]] = {}
+        #: Until when each employee's time is counted: they may be on two
+        #: cameras at once, their minute is still one minute.
+        self._emp_until: dict[str, float] = {}
+        #: Told when a person loses an employee's name (FaceWatch forgets it too).
+        self.on_unnamed: Callable[[int], None] | None = None
         #: Cashier spots found on cameras without a «Место кассира» zone.
         self._cashier_spots: dict[str, list[_Spot]] = {}
         #: (when, look) of people already offered for staying long.
         self._long_offered: list[tuple[float, np.ndarray]] = []
-        #: (when, look) of people nobody named who stay like staff (12 h).
-        self._staff_looks: list[tuple[float, np.ndarray]] = []
+        #: Clothes of people nobody named who stay like staff (12 h).
+        self._unnamed = StaffGallery()
         #: When the cashier was last seen at one of them, per camera.
         self._spot_seen: dict[str, float] = {}
         self.feed: list[dict] = []  # live events for the UI ("Посетитель вошёл", ...)
@@ -412,22 +449,22 @@ class StoreActivity:
         """Lock held."""
         v.likely_staff = True
         self._undo_visitor(v, ts)
-        if v.feature is not None:
-            self._learn_staff_look(v.feature, ts)
 
-    def _learn_staff_look(self, feature: np.ndarray, ts: float) -> None:
-        """Lock held."""
-        f = feature / max(float(np.linalg.norm(feature)), 1e-12)
-        looks = [(t, x) for t, x in self._staff_looks if ts - t < LEARNED_TTL_SEC and x.shape == f.shape]
-        if all(float(x @ f) < LEARNED_DISTINCT for _, x in looks):
-            looks = (looks + [(ts, f)])[-STAFF_LOOKS_MAX:]
-        self._staff_looks = looks
-
-    def _looks_like_staff(self, feature: np.ndarray, ts: float) -> bool:
-        """Lock held."""
-        f = feature / max(float(np.linalg.norm(feature)), 1e-12)
-        return any(ts - t < LEARNED_TTL_SEC and x.shape == f.shape and float(x @ f) >= STAFF_LOOK_SAME
-                   for t, x in self._staff_looks)
+    def _check_look(self, v: Visit, ts: float) -> None:
+        """Whose clothes are these? Named when LOOK_CHECKS checks agree (lock held)."""
+        hit = self.gallery.match(v.feature, ts, exclude=v.not_them)
+        who = hit or (None if v.likely_staff else self._unnamed.match(v.feature, ts))
+        of = who[0] if who is not None else None
+        v.look_hits = 0 if of is None else v.look_hits + 1 if of == v.look_of else 1
+        v.look_of = of
+        if v.look_hits < LOOK_CHECKS:
+            return
+        if hit is None:
+            self._make_likely_staff(v, ts)
+            return
+        v.look_sim = hit[2]
+        if v.staff_id != hit[0]:
+            self._make_staff(v, hit[0], hit[1], ts)
 
     def is_guessed_cashier(self, gid: int) -> bool:
         """The cashier only by the zone-less guess: labelled, but no alerts."""
@@ -442,6 +479,8 @@ class StoreActivity:
             if v is None:
                 v = self._visits[gid] = Visit(gid=gid, first=ts, last=ts)
             v.by_face = True
+            v.face_at = max(v.face_at, ts)
+            v.not_them.discard(employee_id)
             if v.staff_id != employee_id:
                 self._make_staff(v, employee_id, name, ts)
             self._known[gid] = (employee_id, name, True)
@@ -451,6 +490,33 @@ class StoreActivity:
         v.staff_id, v.staff_name = employee_id, name
         self._known[v.gid] = (employee_id, name, v.by_face)
         self._undo_visitor(v, ts)
+
+    def _unname(self, v: Visit) -> None:
+        """Not this employee after all: an unknown person again (lock held)."""
+        if v.feature is not None:
+            self.gallery.unlearn(v.staff_id, v.feature)
+        v.not_them.add(v.staff_id)
+        v.staff_id, v.staff_name, v.by_face, v.look_sim = None, "", False, 0.0
+        self._known.pop(v.gid, None)
+        if self.on_unnamed is not None:
+            self.on_unnamed(v.gid)
+
+    def _one_place_each(self, obs: list[Observation]) -> None:
+        """Nobody is in one picture twice: of two people with one employee's
+        name, the better proven keeps it (lock held). CAM 02, 2026-12-25:
+        three people in dark clothes were all the same employee."""
+        holder: dict[str, Visit] = {}
+        for gid in dict.fromkeys(o.gid for o in obs):
+            v = self._visits.get(gid)
+            if v is None or v.staff_id is None:
+                continue
+            other = holder.get(v.staff_id)
+            if other is None:
+                holder[v.staff_id] = v
+                continue
+            keep, drop = sorted((v, other), key=lambda x: (x.by_face, x.face_at, x.look_sim), reverse=True)
+            holder[v.staff_id] = keep
+            self._unname(drop)
 
     def _undo_visitor(self, v: Visit, ts: float) -> None:
         """Take back what a "visitor" was counted for: they work here (lock held)."""
@@ -498,18 +564,16 @@ class StoreActivity:
                     v.feature = o.feature if v.feature is None else _blend(v.feature, o.feature)
                 if ts - v.checked_at >= RECHECK_SEC and v.feature is not None and not v.by_face:
                     v.checked_at = ts
-                    hit = self.gallery.match(v.feature, ts)
-                    if hit is not None and v.staff_id != hit[0]:
-                        self._make_staff(v, hit[0], hit[1], ts)
-                    if v.staff_id is None and not v.likely_staff and self._looks_like_staff(v.feature, ts):
+                    self._check_look(v, ts)
+                if v.staff_id is None and not v.cashier and v.last - v.first >= LONG_STAY_SEC:
+                    if not v.likely_staff:
                         self._make_likely_staff(v, ts)
-                    elif v.likely_staff:
-                        self._learn_staff_look(v.feature, ts)
-                if (v.staff_id is None and not v.likely_staff and not v.cashier
-                        and v.last - v.first >= LONG_STAY_SEC):
-                    self._make_likely_staff(v, ts)
+                    # Only those who stayed teach, not those who look like them.
+                    if v.feature is not None and ts - v.learned_at >= RECHECK_SEC:
+                        v.learned_at = ts
+                        self._unnamed.learn(f"{self.run_id}-{v.gid}", "", v.feature, ts)
                 if (v.by_face and v.staff_id is not None and v.feature is not None
-                        and ts - v.learned_at >= RECHECK_SEC):
+                        and ts - v.face_at <= FACE_FRESH_SEC and ts - v.learned_at >= RECHECK_SEC):
                     v.learned_at = ts
                     self.gallery.learn(v.staff_id, v.staff_name, v.feature, ts)
                 if o.crop_jpeg is not None and o.area >= v.best_area:
@@ -549,6 +613,9 @@ class StoreActivity:
                             self._use_spot(spot, v, v.cashier_sec, ts)
 
                 if v.staff_id is not None:
+                    # Only time not counted yet (from another camera).
+                    dt = min(dt, max(0.0, ts - self._emp_until.get(v.staff_id, -1e18)))
+                    self._emp_until[v.staff_id] = max(ts, self._emp_until.get(v.staff_id, ts))
                     if _in_hours(ts, self.open_time, self.close_time):
                         day = self._emp(v.staff_id, ts)
                         day.on_shift_s += dt
@@ -578,7 +645,7 @@ class StoreActivity:
                         # Same person: already counted (no new "вошёл"), or an
                         # employee / the cashier whose time goes on next frame.
                         v = self._merge_into(old, v)
-                        if v.staff_id is not None or v.cashier:
+                        if v.staff_id is not None or v.cashier or v.likely_staff:
                             continue
                 if not v.entered and checked and ts - v.first >= ENTER_AFTER_SEC:
                     v.entered = True
@@ -598,6 +665,7 @@ class StoreActivity:
                         v.flag_ts["paid"] = ts
                         self._bump(ts, "paid")
                 self._staff_candidate(v, kinds, dt)
+            self._one_place_each(obs)
             self._close_visits(ts)
 
     def _learn_spot(self, camera: str, at: tuple[float, float], ts: float) -> _Spot:
@@ -679,11 +747,16 @@ class StoreActivity:
             spots = {cam: [{"x": round(p.x, 4), "y": round(p.y, 4), "used_s": round(p.used_s, 1),
                             "visits": p.visits, "last": round(p.last, 1)} for p in ss]
                      for cam, ss in self._cashier_spots.items() if ss}
-            staff_looks = [[round(t, 1), [round(float(x), 5) for x in f]] for t, f in self._staff_looks]
-        return {"spots": spots, "looks": self.gallery.export_learned(), "staff_looks": staff_looks}
+        return {"spots": spots, "face_looks": self.gallery.export_learned(),
+                "unnamed_looks": self._unnamed.export_learned()}
 
     def import_learned(self, data: dict, now: float) -> None:
-        """State saved by :meth:`export_learned` (an older run of this store)."""
+        """State saved by :meth:`export_learned` (an older run of this store).
+
+        Files up to 2026-12-25 kept clothes under ``looks`` / ``staff_looks``;
+        those are other people's too (one employee's 20 were 0.17-0.48 alike)
+        and are not read.
+        """
         spots: dict[str, list[_Spot]] = {}
         for cam, items in ((data or {}).get("spots") or {}).items():
             ss = [_Spot(x=float(i["x"]), y=float(i["y"]), used_s=float(i.get("used_s", 0)),
@@ -691,12 +764,10 @@ class StoreActivity:
                   for i in items if now - float(i.get("last", 0)) <= SPOT_FORGET_SEC]
             if ss:
                 spots[cam] = ss[-SPOTS_MAX:]
-        staff_looks = [(float(t), np.asarray(f, dtype=np.float32))
-                       for t, f in (data or {}).get("staff_looks") or [] if now - float(t) < LEARNED_TTL_SEC]
         with self._lock:
             self._cashier_spots = spots
-            self._staff_looks = staff_looks[-STAFF_LOOKS_MAX:]
-        self.gallery.import_learned((data or {}).get("looks") or {}, now)
+        self.gallery.import_learned((data or {}).get("face_looks") or {}, now)
+        self._unnamed.import_learned((data or {}).get("unnamed_looks") or {}, now)
 
     def _staff_candidate(self, v: Visit, kinds: dict, dt: float) -> None:
         """Unknown person working in a staff zone or at the cashier's spot: a
@@ -765,6 +836,8 @@ class StoreActivity:
                 sim = float(v.feature @ new.feature)
                 if sim < REJOIN_SIM:
                     continue
+            if (v.staff_id is not None or v.likely_staff) and (sim is None or sim < REJOIN_STAFF_SIM):
+                continue  # a customer who came to where the employee was
             key = (sim if sim is not None else 0.0, -dist)
             if best_key is None or key > best_key:
                 best, best_key = v, key
@@ -843,7 +916,8 @@ class StoreActivity:
             self._last_tick.clear()
             self._cashier_spots.clear()
             self._spot_seen.clear()
-            self._staff_looks.clear()
+            self._unnamed = StaffGallery()
+            self._emp_until.clear()
             self._known.clear()
             self.feed = []
 

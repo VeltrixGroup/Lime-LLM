@@ -146,6 +146,7 @@ class StoreContext:
         if faces.enabled():
             faces.get_models()
             self.faces = FaceWatch(faces.get_models, on_staff=self._staff_by_face)
+            self.activity.on_unnamed = self.faces.unname
         #: Still objects the detector learned per camera (things that look
         #: like a person): ``camera -> [[learned_at, x1, y1, x2, y2], ...]``.
         self.static_boxes: dict[str, list[list[float]]] = {}
