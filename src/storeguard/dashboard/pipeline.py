@@ -325,6 +325,9 @@ _RING_MAX_FRAMES = 450
 _OFFLINE_AFTER_SEC = 60.0
 #: Show the idle timer on an employee's box after this much stillness.
 _IDLE_SHOW_AFTER_SEC = 60.0
+#: How often a camera hands the still objects its detector learned to the
+#: store's saved state (StoreContext.save_learned writes them).
+_STATIC_SAVE_SEC = 60.0
 #: After an incident, a better face of the person is still sent this long.
 _FACE_LATER_SEC = 120.0
 #: Grab a crop of a possible new employee at most this often (seconds).
@@ -536,6 +539,8 @@ class DetectionSession:
         self._paid_seen: set[int] = set()
         self._announced: set[tuple[str, int]] = set()
         self._crop_at: dict[int, float] = {}
+        self._static_saved_at = -1e9
+        self._static_loaded = False
         self._offline_reported = False
         self._action_cfg = action
         self._action_scenarios: list = []
@@ -887,6 +892,14 @@ class DetectionSession:
 
         return detect
 
+    def _load_static(self, frame: np.ndarray) -> None:
+        """The still objects this camera's detector learned before a restart."""
+        load = getattr(self._tracker, "import_static", None)
+        boxes = self.context.static_for(self.filename)
+        if load is not None and boxes:
+            h, w = frame.shape[:2]
+            load(boxes, w, h)
+
     def _analyse(
         self,
         frame: np.ndarray,
@@ -911,11 +924,23 @@ class DetectionSession:
                    if t.track_id not in watched and ctx.activity.is_guessed_cashier(t.track_id)}
         staff_tracks = [t for t in tracks if t.track_id in watched]
         guessed_tracks = [t for t in tracks if t.track_id in guessed]
+        # Nobody named them, but they stay like staff: «Сотрудник?», a label only.
+        likely = {t.track_id for t in tracks if t.track_id not in watched and t.track_id not in guessed
+                  and ctx.activity.is_likely_staff(t.track_id)}
+        # Idle is watched for employees and a cashier in a drawn zone; a spot
+        # found by itself may be a desk in the back room, where sitting still
+        # is the work.
+        idle_ids = {t.track_id for t in staff_tracks if not ctx.activity.is_auto_cashier(t.track_id)}
         events: list[Event] = []
+        if ts - self._static_saved_at >= _STATIC_SAVE_SEC:
+            self._static_saved_at = ts
+            export = getattr(self._tracker, "export_static", None)
+            if export is not None and w and h:
+                ctx.remember_static(cam, export(w, h))
 
         # Phone / idle thresholds come from the rules.
         self._idle.idle_sec = ctx.idle_sec
-        idle_events = self._idle.update(frame, staff_tracks, ts)
+        idle_events = self._idle.update(frame, [t for t in staff_tracks if t.track_id in idle_ids], ts)
         phone_events: list[Event] = []
         if self._phone is not None and (staff_tracks or guessed_tracks):
             self._phone.phone_sec = ctx.phone_sec
@@ -945,7 +970,7 @@ class DetectionSession:
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
             phone_for = (self._phone.holding_for(gid, ts)
                          if (self._phone and (gid in watched or gid in guessed)) else None)
-            still_for = self._idle.still_for(gid, ts) if gid in watched else None
+            still_for = self._idle.still_for(gid, ts) if gid in idle_ids else None
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
             area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
@@ -988,6 +1013,9 @@ class DetectionSession:
                 else:
                     self._announced.discard(("phone", gid))
                     self._announced.discard(("idle", gid))
+            elif gid in likely:
+                n_staff += 1
+                label, color, rec = "Сотрудник?", COLOR_STAFF, False
             elif gid in guessed:
                 n_staff += 1
                 label, color, rec = "Кассир?", COLOR_CASHIER, False
@@ -1003,7 +1031,8 @@ class DetectionSession:
                 "box": [round(t.box[0] / w, 4), round(t.box[1] / h, 4),
                         round((t.box[2] - t.box[0]) / w, 4), round((t.box[3] - t.box[1]) / h, 4)],
                 "label": label, "color": color, "rec": rec,
-                "kind": "cashier" if cashier or gid in guessed else "staff" if gid in watched else "visitor",
+                "kind": ("cashier" if cashier or gid in guessed
+                         else "staff" if gid in watched or gid in likely else "visitor"),
             })
             # Served at a register -> POS receipt cross-check: once per person
             # for the whole store, from the camera that sees them at the
@@ -1081,6 +1110,7 @@ class DetectionSession:
                 )
             self._tracker = _build_tracker(tracker_cfg)
             self._tracker.reset()
+            self._static_loaded = False
             # Test doubles and older trackers have no ReID model: fall back
             # to colour histograms inside CameraIdentities.
             get_encoder = getattr(self._tracker, "appearance_encoder", None)
@@ -1241,6 +1271,9 @@ class DetectionSession:
                             mono - last_active < _IDLE_AFTER_SEC
                             or mono - last_look >= _IDLE_CHECK_SEC
                         )
+                    if not self._static_loaded:  # before the first frame makes any track
+                        self._static_loaded = True
+                        self._load_static(frame)
                     try:
                         if look:
                             tracks = self._tracker.update(frame)

@@ -486,3 +486,79 @@ def test_someone_else_at_her_spot_does_not_inherit_it() -> None:
         act.observe([Observation(gid=2, pos=(0.53, 0.99), feature=other, auto_cashier=True,
                                  camera="CAM 05")], t + 5 + i)
     assert not act.is_cashier(2)
+
+
+
+def test_a_spot_found_by_itself_alerts_the_phone_but_not_sitting_still(monkeypatch) -> None:
+    """A learned spot may be a desk in the back room (CAM 04), where sitting
+    still is the work: no idle alert there; in a drawn zone there is one."""
+    q: queue.Queue = queue.Queue()
+    s, ctx = _session(monkeypatch, phones=False, q=q)
+    ctx.apply_config({"rules": {"phone_min": 100, "idle_min": 0.0005}})
+    s._zones = []
+    ctx.cashier_zone_cameras.clear()
+    monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
+    monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)
+    monkeypatch.setattr(staff, "SITTING_SEC", 0.01)
+    monkeypatch.setattr(staff, "SPOT_CONFIRM_SEC", 0.1)
+    s.start()
+    with pytest.raises(queue.Empty):
+        q.get(timeout=1.5)
+    s.stop()
+    assert any(p["label"].startswith("Кассир") for p in s.peek_meta(0)[1]["people"])
+
+    q2: queue.Queue = queue.Queue()
+    s2, ctx2 = _session(monkeypatch, phones=False, q=q2)  # the zone is drawn
+    ctx2.apply_config({"rules": {"phone_min": 100, "idle_min": 0.0005}})
+    s2.start()
+    ev = q2.get(timeout=5)[0]
+    s2.stop()
+    assert ev.kind == "idle" and ev.extra["role"] == "cashier"
+
+
+def test_someone_who_stays_long_is_shown_as_staff(monkeypatch) -> None:
+    """CAM 01 / CAM 02 / CAM 04, 2026-12-25: employees nobody named showed
+    as «Посетитель» all day. Staying long makes them «Сотрудник?»."""
+    s, ctx = _session(monkeypatch, phones=False)
+    monkeypatch.setattr(staff, "LONG_STAY_SEC", 0.01)
+    s.start()
+    deadline, other = time.time() + 3, None
+    while time.time() < deadline and other is None:
+        time.sleep(0.05)
+        got = s.peek_meta(0)
+        other = next((p for p in (got[1] if got else {}).get("people", []) if p["id"] == 2
+                      and p["label"] == "Сотрудник?"), None)
+    s.stop()
+    assert other is not None and other["kind"] == "staff"
+    assert not s._stats.error
+
+
+class _RegisterStill(_Register):
+    """A detector that learned a still object, and records what it was given."""
+
+    calls: list = []
+
+    def import_static(self, boxes, w, h):
+        self.calls.append(("import", boxes, w, h))
+
+    def update(self, frame):
+        self.calls.append(("update",))
+        return super().update(frame)
+
+    def export_static(self, w, h):
+        return [[0.5, 0.6, 0.55, 0.9]]
+
+
+def test_the_camera_gets_its_still_objects_back_before_its_first_frame(monkeypatch) -> None:
+    s, ctx = _session(monkeypatch, phones=False)
+    monkeypatch.setattr(pipeline, "PersonTracker", _RegisterStill)
+    monkeypatch.setattr(_RegisterStill, "calls", [])
+    ctx.remember_static("Касса 2 верх", [[0.1, 0.2, 0.3, 0.4]])  # learned before the restart
+    s.start()
+    time.sleep(0.5)
+    s.stop()
+    calls = _RegisterStill.calls
+    assert calls[0][0] == "import" and calls[0][1] == [[0.1, 0.2, 0.3, 0.4]]
+    assert ("update",) in calls[1:]
+    # ...and what it knows now is kept for the next restart.
+    assert ctx.static_for("Касса 2 верх") == [[0.5, 0.6, 0.55, 0.9]]

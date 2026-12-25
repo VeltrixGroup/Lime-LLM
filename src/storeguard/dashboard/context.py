@@ -32,6 +32,18 @@ from storeguard.staff import StaffGallery, StoreActivity
 
 _console = Console(stderr=True)
 
+#: A still object not seen for this long is forgotten (it may have moved;
+#: if it is still there the detector learns it again in 20 s).
+STATIC_FORGET_SEC = 3 * 86400.0
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
 DEFAULT_RULES = {
     "phone_min": 5.0, "idle_min": 5.0, "theft": True, "cash": True, "refund": True, "clip_sec": 20,
 }
@@ -134,6 +146,9 @@ class StoreContext:
         if faces.enabled():
             faces.get_models()
             self.faces = FaceWatch(faces.get_models, on_staff=self._staff_by_face)
+        #: Still objects the detector learned per camera (things that look
+        #: like a person): ``camera -> [[learned_at, x1, y1, x2, y2], ...]``.
+        self.static_boxes: dict[str, list[list[float]]] = {}
         learned_dir = Path(os.environ.get("STOREGUARD_LEARNED_DIR", "data/learned"))
         self._learned_path = learned_dir / f"{tenant_id}.json" if tenant_id else None
         self.load_learned()
@@ -145,11 +160,31 @@ class StoreContext:
             return
         try:
             data = json.loads(self._learned_path.read_text(encoding="utf-8"))
-            self.activity.import_learned(data, time.time())
+            now = time.time()
+            self.activity.import_learned(data, now)
+            self.static_boxes = {
+                cam: kept for cam, items in (data.get("static") or {}).items()
+                if (kept := [i for i in items if now - float(i[0]) < STATIC_FORGET_SEC])
+            }
             if self.faces is not None:
                 self.faces.import_learned(data.get("faces") or {})
         except Exception as exc:  # noqa: BLE001 - start fresh rather than not at all
             _console.log(f"[yellow]store: learned state not loaded: {exc}[/yellow]")
+
+    def remember_static(self, camera: str, boxes: list[list[float]]) -> None:
+        """The detector's still objects on ``camera`` now (frame fractions)."""
+        now = round(time.time(), 1)
+        with self._lock:
+            old = self.static_boxes.get(camera, [])
+            out = []
+            for b in boxes:
+                prev = next((o for o in old if _iou(o[1:], b) >= 0.9), None)
+                out.append([prev[0] if prev else now] + [round(float(v), 4) for v in b])
+            self.static_boxes[camera] = out[-64:]
+
+    def static_for(self, camera: str) -> list[list[float]]:
+        with self._lock:
+            return [list(o[1:]) for o in self.static_boxes.get(camera, [])]
 
     def save_learned(self) -> None:
         if self._learned_path is None:
@@ -157,6 +192,8 @@ class StoreContext:
         try:
             data = self.activity.export_learned()
             data["faces"] = self.faces.export_learned() if self.faces is not None else {}
+            with self._lock:
+                data["static"] = {cam: list(items) for cam, items in self.static_boxes.items() if items}
             if not any(data.values()) and not self._learned_path.exists():
                 return  # nothing learned yet: no file
             data["saved"] = round(time.time(), 1)
