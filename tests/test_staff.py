@@ -19,6 +19,8 @@ from storeguard.geometry import Zone
 from storeguard.reid import IdentityRegistry
 from storeguard.staff import (
     CANDIDATE_AFTER_SEC,
+    CASHIER_STAY_SEC,
+    LEARNED_TTL_SEC,
     LEFT_AFTER_SEC,
     Observation,
     StaffGallery,
@@ -143,6 +145,57 @@ def test_unknown_person_in_staff_zone_becomes_candidate() -> None:
     # tagged with this run, so a restart's new person "9" is never the old one
     assert cand["person_id"] == f"{act.run_id}-9" and cand["zone"] == "Склад" and cand["crop"] == b"jpg"
     assert act.take_candidates() == []  # once per visit
+
+
+def test_recognised_by_face_stays_recognised_when_the_id_comes_back() -> None:
+    """Out of sight past LEFT_AFTER_SEC closes the visit; the same person id
+    coming back is still the employee (the face is not matched again)."""
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    act.observe([Observation(gid=5)], t0)
+    act.set_staff(5, "e1", "Эзерханова А.", t0)
+    act.observe([Observation(gid=5)], t0 + 1)
+    act.observe([Observation(gid=6)], t0 + LEFT_AFTER_SEC + 10)  # someone else; 5's visit closes
+    assert act.label(5) == (None, "")
+    for i in range(5):
+        act.observe([Observation(gid=5)], t0 + LEFT_AFTER_SEC + 20 + i)
+    assert act.label(5) == ("e1", "Эзерханова А.")
+    days = {e["employee_id"]: e for e in act.flush()["employees"]}
+    assert days["e1"]["on_shift_s"] > 0
+
+
+def test_a_face_match_teaches_the_gallery_her_clothes_for_the_day() -> None:
+    """Overhead cameras rarely see a face: once one matched, the same look on
+    another person id (new camera, after a break) is recognised as her."""
+    act = StoreActivity(StaffGallery())
+    look = _unit(11)
+    t0 = 1_000_000.0
+    act.observe([Observation(gid=1, feature=look)], t0)
+    act.set_staff(1, "e1", "Эзерханова А.", t0)
+    act.observe([Observation(gid=1, feature=look)], t0 + 1)
+    assert len(act.gallery) == 1
+    for i in range(12):  # another camera, another id, same clothes
+        act.observe([Observation(gid=2, feature=look, camera="CAM 08")], t0 + 100 + i)
+    assert act.label(2) == ("e1", "Эзерханова А.")
+    for i in range(12):  # somebody else
+        act.observe([Observation(gid=3, feature=_unit(12))], t0 + 100 + i)
+    assert act.label(3) == (None, "")
+    # Tomorrow she wears something else: yesterday's look no longer counts.
+    for i in range(12):
+        act.observe([Observation(gid=4, feature=look)], t0 + LEARNED_TTL_SEC + 100 + i)
+    assert act.label(4) == (None, "")
+
+
+def test_the_cashier_found_without_a_zone_is_offered_as_a_new_face() -> None:
+    act = StoreActivity(StaffGallery())
+    feat = _unit(13)
+    t0 = 1_000_000.0
+    for i in range(int(CASHIER_STAY_SEC + CANDIDATE_AFTER_SEC) + 3):
+        act.observe([Observation(gid=7, pos=(0.5, 0.95), auto_cashier=True, feature=feat,
+                                 crop_jpeg=b"jpg" if i == 0 else None, area=100)], t0 + i)
+    assert act.is_cashier(7)
+    (cand,) = act.take_candidates()
+    assert cand["zone"].startswith("Место кассира") and cand["crop"] == b"jpg"
 
 
 # ---------- pipeline: phone / idle only for recognised staff ----------

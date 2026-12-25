@@ -119,6 +119,10 @@ class StoreContext:
         #: Best face per person, matched with staff faces and the stop-list
         #: (``None`` with STOREGUARD_FACES=0). The models load in the background.
         self.faces: FaceWatch | None = None
+        #: Cameras of this store with a «Место кассира» zone. While there are
+        #: none, the cashier is guessed (whoever stays put; staff.CASHIER_STAY_SEC);
+        #: once the owner draws one anywhere, no camera guesses any more.
+        self.cashier_zone_cameras: set[str] = set()
         if faces.enabled():
             faces.get_models()
             self.faces = FaceWatch(faces.get_models, on_staff=self._staff_by_face)

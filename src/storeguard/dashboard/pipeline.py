@@ -29,7 +29,7 @@ from storeguard.dashboard.context import (
 )
 from storeguard.dashboard.payment import PaymentStatusTracker
 from storeguard.detector import PersonTracker
-from storeguard.faces import MATCH_MIN_QUALITY
+from storeguard.faces import MATCH_MIN_QUALITY, PHONE_CONF, PHONE_MEMORY_SEC
 from storeguard.geometry import Zone
 from storeguard.hard_frames import HardFrameCollector
 from storeguard.reid import CameraIdentities, IdentityRegistry
@@ -480,6 +480,8 @@ class DetectionSession:
         # Live cameras never loop; files may.
         self.loop = False if self._is_url else loop
         self._zones = list(zones or [])
+        if context is not None and any(zone_kind(z.name) == "cashier" for z in self._zones):
+            context.cashier_zone_cameras.add(filename)
         self._checkout_dwell_sec = checkout_dwell_sec
         #: Cloud camera id (if this session was started from the cabinet), so
         #: a raised event can be attributed to the right camera in the cloud.
@@ -507,6 +509,10 @@ class DetectionSession:
         self.context = context
         self._registry = context.registry
         self._phone: PhoneScenario | None = None
+        #: Phones seen lately (any person's, PHONE_CONF and up): a face on
+        #: one is a video, not the person (faces.on_head).
+        self._phones_seen: deque[tuple[float, list]] = deque()
+        self._phone_ts = 0.0
         self._idle = IdleScenario(filename)
         #: Per-frame overlay data for the cabinet's live view (drawn client-side).
         self._meta: dict = {"people": [], "counts": {"all": 0, "staff": 0, "visitors": 0}}
@@ -862,6 +868,19 @@ class DetectionSession:
         self.context.add_feed(f"{self.filename} потеряла сигнал", self.filename, COLOR_ALERT, now)
         self._dispatch_events([ev])
 
+    def _phones_also_for_faces(self, scored):
+        """The "on the phone" detector, run once at the lower PHONE_CONF: its
+        sure phones go to the phone check, all of them to the face check."""
+        cfg = getattr(self._tracker, "cfg", None) or self.detector_cfg
+
+        def detect(frame: np.ndarray) -> list[tuple[float, float, float, float]]:
+            held = float(cfg.phone_conf)
+            rows = scored(frame, min(PHONE_CONF, held))
+            self._phones_seen.append((self._phone_ts, [r[:4] for r in rows]))
+            return [r[:4] for r in rows if r[4] >= held]
+
+        return detect
+
     def _analyse(
         self,
         frame: np.ndarray,
@@ -874,9 +893,15 @@ class DetectionSession:
         h, w = frame.shape[:2]
         cam = self.filename
         # Employees and the cashier (whoever works the register, tagged or
-        # not) are watched for phone / idle; visitors never are.
+        # not) are watched for phone / idle; visitors never are. A cashier
+        # only guessed (no zone drawn; stayed put) is labelled «Кассир?» but
+        # never alerted on: the guess picks people who stand still, the idle
+        # alert fires for standing still — people outside, by a display.
         watched = {t.track_id for t in tracks
-                   if ctx.activity.is_staff(t.track_id) or ctx.activity.is_cashier(t.track_id)}
+                   if ctx.activity.is_staff(t.track_id)
+                   or (ctx.activity.is_cashier(t.track_id) and not ctx.activity.is_guessed_cashier(t.track_id))}
+        guessed = {t.track_id for t in tracks
+                   if t.track_id not in watched and ctx.activity.is_guessed_cashier(t.track_id)}
         staff_tracks = [t for t in tracks if t.track_id in watched]
         events: list[Event] = []
 
@@ -886,17 +911,23 @@ class DetectionSession:
         phone_events: list[Event] = []
         if self._phone is not None and staff_tracks:
             self._phone.phone_sec = ctx.phone_sec
+            self._phone_ts = ts
             phone_events = self._phone.update(frame, staff_tracks, ts)
+        while self._phones_seen and ts - self._phones_seen[0][0] > PHONE_MEMORY_SEC:
+            self._phones_seen.popleft()
+        phones_seen = [b for _, boxes in self._phones_seen for b in boxes]
 
         obs: list[Observation] = []
         people: list[dict] = []
         n_staff = 0
-        # No «Место кассира» drawn here: the cashier is found by staying put.
-        auto_cashier = not any(zone_kind(z.name) == "cashier" for z in self._zones)
+        # No «Место кассира» drawn anywhere in the store: the cashier is
+        # guessed by staying put (a fallback; a drawn zone is exact).
+        auto_cashier = not ctx.cashier_zone_cameras and not any(
+            zone_kind(z.name) == "cashier" for z in self._zones)
         for t in tracks:
             gid = t.track_id
             if ctx.faces is not None:
-                ctx.faces.offer(cam, gid, frame, t.box, ts)
+                ctx.faces.offer(cam, gid, frame, t.box, ts, keypoints=t.keypoints, phones=phones_seen)
             emp_id, name = ctx.activity.label(gid)
             cashier = gid in watched and ctx.activity.is_cashier(gid)
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
@@ -905,7 +936,9 @@ class DetectionSession:
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
             area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
-            if emp_id is None and any(zone_kind(z) in ("staff", "cashier") for z in zones):
+            # A crop for «Новые лица»: an unknown person in a staff zone, or the
+            # cashier found without a zone (the owner tags who it is).
+            if emp_id is None and (cashier or any(zone_kind(z) in ("staff", "cashier") for z in zones)):
                 if ts - self._crop_at.get(gid, -1e9) >= _CROP_EVERY_SEC:
                     self._crop_at[gid] = ts
                     crop = _crop_jpeg(frame, t.box)
@@ -940,6 +973,9 @@ class DetectionSession:
                 else:
                     self._announced.discard(("phone", gid))
                     self._announced.discard(("idle", gid))
+            elif gid in guessed:
+                n_staff += 1
+                label, color, rec = "Кассир?", COLOR_CASHIER, False
             else:
                 paid = statuses.get(gid) == "paid"
                 label = f"Посетитель #{gid} · {round(t.conf * 100)}%" + (" · оплатил" if paid else "")
@@ -949,7 +985,7 @@ class DetectionSession:
                 "box": [round(t.box[0] / w, 4), round(t.box[1] / h, 4),
                         round((t.box[2] - t.box[0]) / w, 4), round((t.box[3] - t.box[1]) / h, 4)],
                 "label": label, "color": color, "rec": rec,
-                "kind": "cashier" if cashier else "staff" if gid in watched else "visitor",
+                "kind": "cashier" if cashier or gid in guessed else "staff" if gid in watched else "visitor",
             })
             # Served at a register -> POS receipt cross-check: once per person
             # for the whole store, from the camera that sees them at the
@@ -1046,8 +1082,12 @@ class DetectionSession:
                 else None
             )
             detect_phones = getattr(self._tracker, "detect_phones", None)
-            if detect_phones is not None:
+            scored = getattr(self._tracker, "detect_phones_scored", None)
+            if scored is not None:
+                self._phone = PhoneScenario(self.filename, self._phones_also_for_faces(scored))
+            elif detect_phones is not None:
                 self._phone = PhoneScenario(self.filename, detect_phones)
+            self._phones_seen.clear()
             self._payment.reset()
             self._exit_scenario.reset()
             with self._lock:

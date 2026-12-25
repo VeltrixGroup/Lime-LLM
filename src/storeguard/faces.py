@@ -83,6 +83,19 @@ OFFER_EVERY_SEC = 0.5
 #: ...and much less often once their face is already very good.
 OFFER_EVERY_GOOD_SEC = 3.0
 GOOD_ENOUGH = 0.85
+#: A face counts only on the person's head. With a pose model, one of the
+#: person's head points (nose, eyes, ears) at least this sure must lie on
+#: the face (or within HEAD_MARGIN of its size around it). The face
+#: detector is just as sure of a face in a video on a phone, or of a fist,
+#: as of a real one: on the overhead register cameras those won the
+#: incident photo (9 of 32 on 2026-12-24/25).
+HEAD_POINT_CONF = 0.3
+HEAD_MARGIN = 0.25
+#: ...and a face inside a phone (found this sure, in the last PHONE_MEMORY_SEC)
+#: is a video. Lower than the "on the phone" threshold: a phone held still,
+#: screen up, is found at 0.15-0.25 in some frames (CAM 05 replay).
+PHONE_CONF = 0.15
+PHONE_MEMORY_SEC = 2.0
 #: People unseen this long are forgotten (their best shot goes with them).
 FORGET_AFTER_SEC = 900.0
 #: A stop-list person raises one alert per this many seconds at most.
@@ -232,6 +245,30 @@ def face_quality(image: np.ndarray, face: Face, scale: float = 1.0) -> float:
     sharp_q = float(np.clip(cv2.Laplacian(gray, cv2.CV_32F).var() / 250.0, 0, 1))
     q = (0.35 * size_q + 0.2 * sharp_q + 0.45 * frontal_q) * min(1.0, face.score / 0.9)
     return round(float(np.clip(q, 0, 1)), 3)
+
+
+def on_head(
+    face: Face, scale: float, origin: tuple[int, int],
+    keypoints: np.ndarray | None, phones: list | tuple = (),
+) -> bool:
+    """Is this face (pixels of the head crop at ``origin``, enlarged ``scale``
+    times) a real one: on the person's head, not a video on a phone?"""
+    x, y, w, h = face.box
+    fx, fy, fw, fh = origin[0] + x / scale, origin[1] + y / scale, w / scale, h / scale
+    cx, cy = fx + fw / 2, fy + fh / 2
+    for px1, py1, px2, py2 in phones:
+        mx, my = 0.15 * (px2 - px1), 0.15 * (py2 - py1)
+        if px1 - mx <= cx <= px2 + mx and py1 - my <= cy <= py2 + my:
+            return False
+    if keypoints is None or len(keypoints) < 5:
+        return True  # no pose model: nothing to check against
+    m = HEAD_MARGIN
+    return any(
+        s >= HEAD_POINT_CONF
+        and fx - m * fw <= kx <= fx + (1 + m) * fw
+        and fy - m * fh <= ky <= fy + (1 + m) * fh
+        for kx, ky, s in keypoints[:5]  # nose, eyes, ears (COCO order)
+    )
 
 
 def _face_jpeg(image: np.ndarray, face: Face, max_side: int = 200) -> bytes | None:
@@ -453,8 +490,15 @@ class FaceWatch:
     def offer(
         self, camera: str, gid: int, frame: np.ndarray,
         box: tuple[float, float, float, float], ts: float,
+        keypoints: np.ndarray | None = None,
+        phones: list[tuple[float, float, float, float]] | tuple = (),
     ) -> None:
-        """A camera sees person ``gid`` at ``box`` (x1, y1, x2, y2 of ``frame``)."""
+        """A camera sees person ``gid`` at ``box`` (x1, y1, x2, y2 of ``frame``).
+
+        ``keypoints``: the person's 17 pose points ``(x, y, score)`` in frame
+        pixels, if the detector gives them; ``phones``: phone boxes seen
+        lately. A face must sit on the head and not on a phone (:func:`on_head`).
+        """
         with self._lock:
             p = self._people.get(gid)
             if p is None:
@@ -475,7 +519,8 @@ class FaceWatch:
         head = frame[hy0:hy1, hx0:hx1]
         if head.size == 0:
             return
-        item = (camera, gid, head.copy(), (hx0, hy0), ts)
+        kp = None if keypoints is None else np.asarray(keypoints, np.float32).copy()
+        item = (camera, gid, head.copy(), (hx0, hy0), ts, kp, list(phones))
         if self._sync:
             self._process(*item)
             return
@@ -528,7 +573,10 @@ class FaceWatch:
             except Exception as exc:  # noqa: BLE001 - never stop the faces thread
                 _console.log(f"[yellow]Faces: {exc}[/yellow]")
 
-    def _process(self, camera: str, gid: int, head: np.ndarray, origin, ts: float) -> None:
+    def _process(
+        self, camera: str, gid: int, head: np.ndarray, origin, ts: float,
+        keypoints: np.ndarray | None = None, phones: list | tuple = (),
+    ) -> None:
         models = self.models
         if models is None:
             return
@@ -537,7 +585,8 @@ class FaceWatch:
         if max(head.shape[:2]) < 200:
             scale = min(3.0, 200 / max(head.shape[:2]))
             head = cv2.resize(head, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        faces = [f for f in models.detector.detect(head) if f.box[2] / scale >= MIN_FACE_PX]
+        faces = [f for f in models.detector.detect(head)
+                 if f.box[2] / scale >= MIN_FACE_PX and on_head(f, scale, origin, keypoints, phones)]
         if not faces:
             return
         face = max(faces, key=lambda f: f.score * f.box[2] * f.box[3])

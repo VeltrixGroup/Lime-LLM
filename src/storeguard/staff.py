@@ -31,6 +31,13 @@ import numpy as np
 STAFF_THRESHOLD = 0.62
 #: Re-check an identity against the gallery this often (seconds).
 RECHECK_SEC = 10.0
+#: A person recognised by face lends their look (ReID appearance) to the
+#: gallery for the rest of the day: overhead cameras rarely see a face, but
+#: always see the clothes. Clothes change by tomorrow, so it expires.
+LEARNED_TTL_SEC = 12 * 3600.0
+#: Up to this many looks per employee, each this different from the others.
+LEARNED_MAX = 20
+LEARNED_DISTINCT = 0.9
 #: A visitor counts as "entered" after being seen this long (filters flicker).
 ENTER_AFTER_SEC = 3.0
 #: An identity unseen this long has left the store; its visit is closed.
@@ -52,11 +59,12 @@ CANDIDATE_AFTER_SEC = 30.0
 #: person is the cashier for the rest of their visit (a customer leaning over
 #: the counter for a moment is not).
 CASHIER_AFTER_SEC = 10.0
-#: On a camera with no «Место кассира» zone drawn: this long (cumulative) at
-#: one spot -> the cashier. Customers served at CAM 05 stood 55 s at most
-#: (8 min of real footage, 2026-12-24); the cashier stands there for hours.
-#: Nothing to set up.
-CASHIER_STAY_SEC = 120.0
+#: While no camera of the store has a «Место кассира» zone: this long
+#: (cumulative) at one spot -> the cashier. Customers served at CAM 05 stood
+#: 55 s at most, but on the shop floor a customer waiting by a display stood
+#: past 2 min and was called «Кассир» (2026-12-24); nobody shops at one spot
+#: for 10, the cashier stands there for hours. Drawing the zone is exact.
+CASHIER_STAY_SEC = 600.0
 #: "One spot": feet within this distance (fraction of the frame) of it.
 STAY_RADIUS = 0.12
 #: Away from the spot longer than this starts the count over somewhere else
@@ -65,7 +73,14 @@ STAY_BREAK_SEC = 20.0
 #: Once found that way, the cashier's spot works like a drawn zone for the
 #: rest of the run (CASHIER_AFTER_SEC there): the tracker now and then gives
 #: the cashier a new id, which would otherwise wait the whole STAY time again.
-SPOT_RADIUS = 0.15
+SPOT_RADIUS = 0.10
+#: A new id at that spot is the cashier after this long there (customers
+#: across the counter pass by it; the cashier stays).
+SPOT_AFTER_SEC = 30.0
+#: Spots kept per camera. Every guess used to add one, so a customer who
+#: waited long at the counter made its front "the cashier's spot" and every
+#: customer after them «Кассир» (CAM 02, 2026-12-25).
+SPOTS_MAX = 2
 #: Zone-name prefixes that mark staff-only areas ("служебные зоны").
 STAFF_ZONE_PREFIXES = ("staff", "служ", "склад", "storage", "back", "персонал")
 SHELF_PREFIXES = ("shelf", "полк", "стеллаж")
@@ -103,6 +118,8 @@ class StaffGallery:
         self.threshold = threshold
         self._lock = threading.Lock()
         self._emps: list[Employee] = []
+        #: employee id -> (name, [(when, feature)]): looks learned from face matches.
+        self._learned: dict[str, tuple[str, list[tuple[float, np.ndarray]]]] = {}
 
     def load(self, employees: list[dict]) -> None:
         """``[{"id", "name", "embeddings": [[...], ...]}]`` from the cloud config."""
@@ -119,22 +136,42 @@ class StaffGallery:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._emps)
+            return len({e.id for e in self._emps} | set(self._learned))
 
-    def match(self, feature: np.ndarray | None) -> tuple[str, str, float] | None:
-        """Best employee ``(id, name, similarity)`` above the threshold, else ``None``."""
+    def learn(self, employee_id: str, name: str, feature: np.ndarray, ts: float) -> None:
+        """Remember how this employee looks today (their face just matched)."""
+        f = feature / max(float(np.linalg.norm(feature)), 1e-12)
+        with self._lock:
+            _, looks = self._learned.get(employee_id, (name, []))
+            looks = [(t, v) for t, v in looks if ts - t < LEARNED_TTL_SEC and v.shape == f.shape]
+            if all(float(v @ f) < LEARNED_DISTINCT for _, v in looks):
+                looks = (looks + [(ts, f)])[-LEARNED_MAX:]
+            self._learned[employee_id] = (name, looks)
+
+    def match(self, feature: np.ndarray | None, ts: float | None = None) -> tuple[str, str, float] | None:
+        """Best employee ``(id, name, similarity)`` above the threshold, else ``None``.
+
+        Compares with the samples the owner confirmed and, until they expire
+        (needs ``ts``), the looks learned from face matches today.
+        """
         if feature is None:
             return None
         with self._lock:
+            banks = [(e.id, e.name, e.bank) for e in self._emps]
+            if ts is not None:
+                for emp_id, (name, looks) in self._learned.items():
+                    fresh = [v for t, v in looks if ts - t < LEARNED_TTL_SEC]
+                    if fresh:
+                        banks.append((emp_id, name, np.stack(fresh)))
             best = None
-            for emp in self._emps:
-                if emp.bank.shape[1] != feature.shape[0]:
+            for emp_id, name, bank in banks:
+                if bank.shape[1] != feature.shape[0]:
                     continue
-                sims = emp.bank @ feature
+                sims = bank @ feature
                 k = min(3, len(sims))
                 sim = float(np.sort(sims)[-k:].mean())
                 if sim >= self.threshold and (best is None or sim > best[2]):
-                    best = (emp.id, emp.name, sim)
+                    best = (emp_id, name, sim)
             return best
 
 
@@ -148,6 +185,7 @@ class Visit:
     #: Recognised by face: appearance re-checks don't change it any more.
     by_face: bool = False
     checked_at: float = -1e9
+    learned_at: float = -1e9
     entered: bool = False
     shelves: bool = False
     checkout: bool = False
@@ -158,6 +196,10 @@ class Visit:
     #: Seconds at the cashier's spot; past CASHIER_AFTER_SEC this is the cashier.
     cashier_sec: float = 0.0
     cashier: bool = False
+    #: Found by the zone-less guess (stayed put), not in a drawn zone: shown,
+    #: never alerted on — the guess picks whoever stands still, which is just
+    #: what the idle alert fires for (people waiting outside, by a display).
+    cashier_guessed: bool = False
     #: Zone-less cashier: the spot the person keeps to, and for how long.
     stay_anchor: tuple[float, float] | None = None
     stay_sec: float = 0.0
@@ -233,6 +275,10 @@ class StoreActivity:
         self._emp_deltas: dict[tuple[str, str], _EmpDay] = {}
         self._candidates: list[dict] = []
         self._last_tick: dict[int, float] = {}
+        #: Who each recognised person id is, kept after their visit closes: the
+        #: id comes back (out of sight for a while, another camera), the face
+        #: that recognised them is not looked at again.
+        self._known: dict[int, tuple[str, str, bool]] = {}
         #: Cashier spots found on cameras without a «Место кассира» zone.
         self._cashier_spots: dict[str, list[tuple[float, float]]] = {}
         #: When the cashier was last seen at one of them, per camera.
@@ -256,6 +302,12 @@ class StoreActivity:
             v = self._visits.get(gid)
             return bool(v and v.cashier)
 
+    def is_guessed_cashier(self, gid: int) -> bool:
+        """The cashier only by the zone-less guess: labelled, but no alerts."""
+        with self._lock:
+            v = self._visits.get(gid)
+            return bool(v and v.cashier and v.cashier_guessed)
+
     def set_staff(self, gid: int, employee_id: str, name: str, ts: float) -> None:
         """Person ``gid`` is this employee (their face matched): sure, so it sticks."""
         with self._lock:
@@ -265,10 +317,12 @@ class StoreActivity:
             v.by_face = True
             if v.staff_id != employee_id:
                 self._make_staff(v, employee_id, name, ts)
+            self._known[gid] = (employee_id, name, True)
 
     def _make_staff(self, v: Visit, employee_id: str, name: str, ts: float) -> None:
         """Turn a "visitor" into an employee and undo their visitor counts (lock held)."""
         v.staff_id, v.staff_name = employee_id, name
+        self._known[v.gid] = (employee_id, name, v.by_face)
         self._undo_visitor(v, ts)
 
     def _undo_visitor(self, v: Visit, ts: float) -> None:
@@ -300,6 +354,9 @@ class StoreActivity:
                     v = self._visits[o.gid] = Visit(
                         gid=o.gid, first=ts, last=ts, camera=o.camera, first_pos=o.pos
                     )
+                    known = self._known.get(o.gid)
+                    if known is not None:  # recognised earlier today: still them
+                        v.staff_id, v.staff_name, v.by_face = known
                 dt = max(0.0, min(ts - self._last_tick.get(o.gid, ts), 5.0))
                 self._last_tick[o.gid] = ts
                 v.last = max(v.last, ts)
@@ -311,9 +368,13 @@ class StoreActivity:
                     v.feature = o.feature if v.feature is None else _blend(v.feature, o.feature)
                 if ts - v.checked_at >= RECHECK_SEC and v.feature is not None and not v.by_face:
                     v.checked_at = ts
-                    hit = self.gallery.match(v.feature)
+                    hit = self.gallery.match(v.feature, ts)
                     if hit is not None and v.staff_id != hit[0]:
                         self._make_staff(v, hit[0], hit[1], ts)
+                if (v.by_face and v.staff_id is not None and v.feature is not None
+                        and ts - v.learned_at >= RECHECK_SEC):
+                    v.learned_at = ts
+                    self.gallery.learn(v.staff_id, v.staff_name, v.feature, ts)
                 if o.crop_jpeg is not None and o.area >= v.best_area:
                     v.best_crop, v.best_area = o.crop_jpeg, o.area
                 kinds = {zone_kind(z): z for z in o.zones}
@@ -322,9 +383,10 @@ class StoreActivity:
                 # not a visitor either).
                 if "cashier" in kinds:
                     v.cashier_sec += dt
-                    if not v.cashier and v.cashier_sec >= CASHIER_AFTER_SEC:
-                        v.cashier = True
-                        self._undo_visitor(v, ts)
+                    if v.cashier_sec >= CASHIER_AFTER_SEC:
+                        if not v.cashier:
+                            self._undo_visitor(v, ts)
+                        v.cashier, v.cashier_guessed = True, False
                 elif o.auto_cashier and o.pos is not None and v.cashier:
                     if self._at_cashier_spot(o.camera, o.pos):
                         self._spot_seen[o.camera] = ts
@@ -333,14 +395,14 @@ class StoreActivity:
                         v.cashier_sec += dt
                         # The cashier was just here: the same person under a
                         # new id (customers stand across the counter) — no wait.
-                        found = (v.cashier_sec >= CASHIER_AFTER_SEC
+                        found = (v.cashier_sec >= SPOT_AFTER_SEC
                                  or ts - self._spot_seen.get(o.camera, -1e9) <= REJOIN_SEC)
                     else:
                         found = _stay(v, o.pos, dt) >= CASHIER_STAY_SEC
                         if found and v.stay_anchor is not None:
-                            self._cashier_spots.setdefault(o.camera, []).append(v.stay_anchor)
+                            self._learn_spot(o.camera, v.stay_anchor)
                     if found:
-                        v.cashier = True
+                        v.cashier, v.cashier_guessed = True, True
                         self._undo_visitor(v, ts)
 
                 if v.staff_id is not None:
@@ -395,6 +457,13 @@ class StoreActivity:
                 self._staff_candidate(v, kinds, dt)
             self._close_visits(ts)
 
+    def _learn_spot(self, camera: str, spot: tuple[float, float]) -> None:
+        """Remember where this camera's cashier stands: the newest SPOTS_MAX
+        places, a place near a known one not counted twice (lock held)."""
+        spots = [p for p in self._cashier_spots.get(camera, [])
+                 if float(np.hypot(p[0] - spot[0], p[1] - spot[1])) > SPOT_RADIUS]
+        self._cashier_spots[camera] = (spots + [spot])[-SPOTS_MAX:]
+
     def _at_cashier_spot(self, camera: str, pos: tuple[float, float]) -> bool:
         """``pos`` is where this camera's zone-less cashier was found (lock held)."""
         return any(float(np.hypot(pos[0] - x, pos[1] - y)) <= SPOT_RADIUS
@@ -404,6 +473,8 @@ class StoreActivity:
         """Unknown person working in a staff zone or at the cashier's spot: a
         "new face" for the owner to tag as an employee (lock held)."""
         zone = kinds.get("staff") or kinds.get("cashier")
+        if zone is None and v.cashier:  # found without a zone: still ask who it is
+            zone = "Место кассира (найдено само)"
         if zone is None:
             return
         v.staff_zone_sec += dt
@@ -468,6 +539,8 @@ class StoreActivity:
         if new.best_area > old.best_area:
             old.best_crop, old.best_area = new.best_crop, new.best_area
         self._visits[new.gid] = old
+        if old.staff_id is not None:
+            self._known[new.gid] = (old.staff_id, old.staff_name, old.by_face)
         return old
 
     def _close_visits(self, ts: float) -> None:
@@ -527,6 +600,7 @@ class StoreActivity:
             self._last_tick.clear()
             self._cashier_spots.clear()
             self._spot_seen.clear()
+            self._known.clear()
             self.feed = []
 
     def take_candidates(self) -> list[dict]:
