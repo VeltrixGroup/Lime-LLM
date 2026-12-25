@@ -925,13 +925,19 @@ class PersonTracker:
         training data), so the 'on phone' scenario is a pure add-on. It is a
         second forward pass, so only call it when that scenario is enabled.
         """
+        # Its own threshold (DetectorCfg.phone_conf), lower than for people.
+        return [b[:4] for b in self.detect_phones_scored(frame, float(self.cfg.phone_conf))]
+
+    def detect_phones_scored(
+        self, frame: np.ndarray, conf: float
+    ) -> list[tuple[float, float, float, float, float]]:
+        """Cell phones at least ``conf`` sure: ``(x1, y1, x2, y2, score)``."""
         if self._phone_engine is None:  # a person-only model knows no phones
             self._phone_engine = _get_engine(
                 self.weights, self.device, self.cfg.imgsz, self.cfg.optimize, self.cfg.own_process
             )
-        # Its own threshold (DetectorCfg.phone_conf), lower than for people.
-        dets = self._phone_engine.detect(frame, (67,), float(self.cfg.phone_conf))
-        return [tuple(float(v) for v in row[:4]) for row in dets]  # type: ignore[misc]
+        dets = self._phone_engine.detect(frame, (67,), float(conf))
+        return [tuple(float(v) for v in row[:5]) for row in dets]  # type: ignore[misc]
 
     # -- false-positive filters -------------------------------------------
 

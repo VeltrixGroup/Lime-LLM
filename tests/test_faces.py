@@ -500,3 +500,50 @@ def test_faces_from_theft_incidents_show_up_by_themselves_one_card_per_person(ap
     # On the stop-list now: the card leaves «Замеченные лица».
     assert owner.post("/api/stoplist", json={"event_id": thief["event_id"]}).status_code == 201
     assert [p["photo_event_id"] for p in owner.get("/api/faces/seen").json()["items"]] == [blurry, stranger]
+
+
+# ---------------------------------------------------------------- real faces only
+
+
+def _pose(nose: tuple[float, float], score: float = 0.9) -> np.ndarray:
+    """17 COCO keypoints: head points around ``nose`` (frame pixels), rest unsure."""
+    kp = np.zeros((17, 3), np.float32)
+    x, y = nose
+    kp[:5] = [(x, y, score), (x - 6, y - 6, score), (x + 6, y - 6, score),
+              (x - 12, y - 3, score), (x + 12, y - 3, score)]
+    return kp
+
+
+# The fake face sits at (20, 20)+60 px of the head crop, which starts at
+# (30, 1) of FRAME for BOX: its centre is about (80, 51) of the frame.
+FACE_CENTRE = (80.0, 51.0)
+
+
+def test_a_face_on_the_persons_head_counts() -> None:
+    watch, models = _watch()
+    models.detector.next = [_face(60)]
+    watch.offer("Вход", 1, FRAME, BOX, ts=1.0, keypoints=_pose(FACE_CENTRE))
+    assert watch.best(1) is not None
+
+
+def test_a_face_away_from_the_head_is_not_theirs() -> None:
+    """A video on a phone in their hands, or a fist: the face detector is as
+    sure of those as of a real face (overhead register cameras, 2026-12-25)."""
+    watch, models = _watch()
+    models.detector.next = [_face(60)]
+    watch.offer("Касса", 2, FRAME, BOX, ts=1.0, keypoints=_pose((200.0, 300.0)))
+    assert watch.best(2) is None
+    # The pose model saw no head at all: no face either.
+    watch.offer("Касса", 3, FRAME, BOX, ts=1.0, keypoints=_pose(FACE_CENTRE, score=0.1))
+    assert watch.best(3) is None
+
+
+def test_a_face_on_a_phone_is_a_video() -> None:
+    watch, models = _watch()
+    models.detector.next = [_face(60)]
+    phone = (60.0, 30.0, 100.0, 75.0)  # around the face
+    # Even when the pose model puts the head there (the person in the video).
+    watch.offer("Касса", 4, FRAME, BOX, ts=1.0, keypoints=_pose(FACE_CENTRE), phones=[phone])
+    assert watch.best(4) is None
+    watch.offer("Касса", 5, FRAME, BOX, ts=1.0, phones=[(200.0, 200.0, 240.0, 260.0)])  # elsewhere
+    assert watch.best(5) is not None

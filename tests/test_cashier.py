@@ -23,6 +23,8 @@ from storeguard.reid import IdentityRegistry
 from storeguard.staff import (
     CANDIDATE_AFTER_SEC,
     CASHIER_AFTER_SEC,
+    SPOT_AFTER_SEC,
+    SPOTS_MAX,
     CASHIER_STAY_SEC,
     STAY_BREAK_SEC,
     Observation,
@@ -237,35 +239,41 @@ def test_with_a_zone_drawn_only_the_zone_makes_the_cashier() -> None:
     assert not act.is_cashier(1)
 
 
-def test_a_camera_without_zones_shows_the_cashier(monkeypatch) -> None:
-    s, ctx = _session(monkeypatch, phones=False)
+def test_a_camera_without_zones_shows_the_guessed_cashier_without_alerts(monkeypatch) -> None:
+    q: queue.Queue = queue.Queue()
+    s, ctx = _session(monkeypatch, phones=True, q=q)
     s._zones = []  # nobody drew «Место кассира» here...
     ctx.cashier_zone_cameras.clear()  # ...or anywhere in the store
     monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
     monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)  # staying put makes the cashier at once
     s.start()
-    deadline = time.time() + 5
+    deadline = time.time() + 2
     cashier = None
-    while time.time() < deadline and cashier is None:
+    while time.time() < deadline:
         time.sleep(0.05)
-        _, meta, _ = s.peek_meta(0)
-        cashier = next((p for p in (meta or {}).get("people", []) if p["kind"] == "cashier"), None)
+        got = s.peek_meta(0)
+        cashier = next((p for p in (got[1] if got else {}).get("people", []) if p["kind"] == "cashier"),
+                       None) or cashier
     s.stop()
-    assert cashier is not None and cashier["label"] == "Кассир"
+    # Shown as a guess, never alerted on: the guess picks whoever stands still
+    # (people waiting outside, by a display), and that is what alerts fire for.
+    assert cashier is not None and cashier["label"] == "Кассир?"
+    with pytest.raises(queue.Empty):  # phones held, 0.03 s limit: still no alert
+        q.get(timeout=0.3)
 
 
 def test_once_found_the_cashier_spot_works_like_a_zone() -> None:
     """The tracker gives the cashier a new id now and then: the new id is the
-    cashier after CASHIER_AFTER_SEC at her spot, not after the whole STAY time."""
+    cashier after SPOT_AFTER_SEC at her spot, not after the whole STAY time."""
     act = StoreActivity(StaffGallery())
     t0 = 1_000_000.0
     t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, t0, pos=(0.52, 0.99))
     assert act.is_cashier(1)
-    t = _keep(act, 2, 1, t + 1, pos=(0.40, 0.98))  # same person, new id: takes over at once
+    t = _keep(act, 2, 1, t + 1, pos=(0.46, 0.98))  # same person, new id: takes over at once
     assert act.is_cashier(2)
-    t = _keep(act, 5, int(CASHIER_AFTER_SEC) - 2, t + 60, pos=(0.45, 0.97))  # back after a break
+    t = _keep(act, 5, int(SPOT_AFTER_SEC) - 2, t + 60, pos=(0.47, 0.97))  # back after a break
     assert not act.is_cashier(5)
-    t = _keep(act, 5, 3, t + 1, pos=(0.45, 0.97))  # ...the spot's own 10 s
+    t = _keep(act, 5, 3, t + 1, pos=(0.47, 0.97))  # ...the spot's own 30 s
     assert act.is_cashier(5)
     # A customer across the counter, the same spot on another camera: no.
     t = _keep(act, 3, 90, t + 1, pos=(0.5, 0.45))
@@ -292,3 +300,18 @@ def test_a_zone_on_any_camera_stops_the_guessing_everywhere(monkeypatch) -> None
         kinds |= {p["kind"] for p in (got[1] if got else {}).get("people", [])}
     floor.stop()
     assert kinds == {"visitor"}
+
+
+def test_cashier_spots_do_not_pile_up() -> None:
+    """Each guess used to add a spot: one customer who waited long at the
+    counter made its front «the cashier's spot» for every customer after."""
+    act = StoreActivity(StaffGallery())
+    t = 1_000_000.0
+    for gid, pos in enumerate([(0.2, 0.9), (0.22, 0.91), (0.5, 0.6), (0.8, 0.5)], start=1):
+        t = _keep(act, gid, int(CASHIER_STAY_SEC) + 1, t + 200, pos=pos)
+        assert act.is_cashier(gid)
+    spots = act._cashier_spots["CAM 05"]
+    assert len(spots) == SPOTS_MAX and spots[-1] == pytest.approx((0.8, 0.5), abs=0.02)
+    # A customer passing the oldest place no longer counts as the cashier.
+    _keep(act, 9, int(SPOT_AFTER_SEC) + 5, t + 200, pos=(0.2, 0.9))
+    assert not act.is_cashier(9)

@@ -73,7 +73,14 @@ STAY_BREAK_SEC = 20.0
 #: Once found that way, the cashier's spot works like a drawn zone for the
 #: rest of the run (CASHIER_AFTER_SEC there): the tracker now and then gives
 #: the cashier a new id, which would otherwise wait the whole STAY time again.
-SPOT_RADIUS = 0.15
+SPOT_RADIUS = 0.10
+#: A new id at that spot is the cashier after this long there (customers
+#: across the counter pass by it; the cashier stays).
+SPOT_AFTER_SEC = 30.0
+#: Spots kept per camera. Every guess used to add one, so a customer who
+#: waited long at the counter made its front "the cashier's spot" and every
+#: customer after them «Кассир» (CAM 02, 2026-12-25).
+SPOTS_MAX = 2
 #: Zone-name prefixes that mark staff-only areas ("служебные зоны").
 STAFF_ZONE_PREFIXES = ("staff", "служ", "склад", "storage", "back", "персонал")
 SHELF_PREFIXES = ("shelf", "полк", "стеллаж")
@@ -189,6 +196,10 @@ class Visit:
     #: Seconds at the cashier's spot; past CASHIER_AFTER_SEC this is the cashier.
     cashier_sec: float = 0.0
     cashier: bool = False
+    #: Found by the zone-less guess (stayed put), not in a drawn zone: shown,
+    #: never alerted on — the guess picks whoever stands still, which is just
+    #: what the idle alert fires for (people waiting outside, by a display).
+    cashier_guessed: bool = False
     #: Zone-less cashier: the spot the person keeps to, and for how long.
     stay_anchor: tuple[float, float] | None = None
     stay_sec: float = 0.0
@@ -291,6 +302,12 @@ class StoreActivity:
             v = self._visits.get(gid)
             return bool(v and v.cashier)
 
+    def is_guessed_cashier(self, gid: int) -> bool:
+        """The cashier only by the zone-less guess: labelled, but no alerts."""
+        with self._lock:
+            v = self._visits.get(gid)
+            return bool(v and v.cashier and v.cashier_guessed)
+
     def set_staff(self, gid: int, employee_id: str, name: str, ts: float) -> None:
         """Person ``gid`` is this employee (their face matched): sure, so it sticks."""
         with self._lock:
@@ -366,9 +383,10 @@ class StoreActivity:
                 # not a visitor either).
                 if "cashier" in kinds:
                     v.cashier_sec += dt
-                    if not v.cashier and v.cashier_sec >= CASHIER_AFTER_SEC:
-                        v.cashier = True
-                        self._undo_visitor(v, ts)
+                    if v.cashier_sec >= CASHIER_AFTER_SEC:
+                        if not v.cashier:
+                            self._undo_visitor(v, ts)
+                        v.cashier, v.cashier_guessed = True, False
                 elif o.auto_cashier and o.pos is not None and v.cashier:
                     if self._at_cashier_spot(o.camera, o.pos):
                         self._spot_seen[o.camera] = ts
@@ -377,14 +395,14 @@ class StoreActivity:
                         v.cashier_sec += dt
                         # The cashier was just here: the same person under a
                         # new id (customers stand across the counter) — no wait.
-                        found = (v.cashier_sec >= CASHIER_AFTER_SEC
+                        found = (v.cashier_sec >= SPOT_AFTER_SEC
                                  or ts - self._spot_seen.get(o.camera, -1e9) <= REJOIN_SEC)
                     else:
                         found = _stay(v, o.pos, dt) >= CASHIER_STAY_SEC
                         if found and v.stay_anchor is not None:
-                            self._cashier_spots.setdefault(o.camera, []).append(v.stay_anchor)
+                            self._learn_spot(o.camera, v.stay_anchor)
                     if found:
-                        v.cashier = True
+                        v.cashier, v.cashier_guessed = True, True
                         self._undo_visitor(v, ts)
 
                 if v.staff_id is not None:
@@ -438,6 +456,13 @@ class StoreActivity:
                         self._bump(ts, "paid")
                 self._staff_candidate(v, kinds, dt)
             self._close_visits(ts)
+
+    def _learn_spot(self, camera: str, spot: tuple[float, float]) -> None:
+        """Remember where this camera's cashier stands: the newest SPOTS_MAX
+        places, a place near a known one not counted twice (lock held)."""
+        spots = [p for p in self._cashier_spots.get(camera, [])
+                 if float(np.hypot(p[0] - spot[0], p[1] - spot[1])) > SPOT_RADIUS]
+        self._cashier_spots[camera] = (spots + [spot])[-SPOTS_MAX:]
 
     def _at_cashier_spot(self, camera: str, pos: tuple[float, float]) -> bool:
         """``pos`` is where this camera's zone-less cashier was found (lock held)."""
