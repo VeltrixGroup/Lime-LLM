@@ -900,26 +900,31 @@ class DetectionSession:
         cam = self.filename
         # Employees and the cashier (whoever works the register, tagged or
         # not) are watched for phone / idle; visitors never are. A cashier
-        # only guessed (no zone drawn; stayed put) is labelled «Кассир?» but
-        # never alerted on: the guess picks people who stand still, the idle
-        # alert fires for standing still — people outside, by a display.
+        # only guessed (no zone drawn; stayed put; spot not confirmed yet) is
+        # labelled «Кассир?»: her phone is shown on the video, but nothing is
+        # alerted until the spot is confirmed, and idle is not watched — the
+        # guess picks people who stand still, people outside, by a display.
         watched = {t.track_id for t in tracks
                    if ctx.activity.is_staff(t.track_id)
                    or (ctx.activity.is_cashier(t.track_id) and not ctx.activity.is_guessed_cashier(t.track_id))}
         guessed = {t.track_id for t in tracks
                    if t.track_id not in watched and ctx.activity.is_guessed_cashier(t.track_id)}
         staff_tracks = [t for t in tracks if t.track_id in watched]
+        guessed_tracks = [t for t in tracks if t.track_id in guessed]
         events: list[Event] = []
 
         # Phone / idle thresholds come from the rules.
         self._idle.idle_sec = ctx.idle_sec
         idle_events = self._idle.update(frame, staff_tracks, ts)
         phone_events: list[Event] = []
-        if self._phone is not None and staff_tracks:
+        if self._phone is not None and (staff_tracks or guessed_tracks):
             self._phone.phone_sec = ctx.phone_sec
             self._phone_ts = ts
             self._people_now = [t.box for t in tracks]
-            phone_events = self._phone.update(frame, staff_tracks, ts)
+            phone_events = [e for e in self._phone.update(frame, staff_tracks + guessed_tracks, ts)
+                            if e.track_id not in guessed]
+            for t in guessed_tracks:  # alert once she is the cashier for sure
+                self._phone.rearm(t.track_id)
         while self._phones_seen and ts - self._phones_seen[0][0] > PHONE_MEMORY_SEC:
             self._phones_seen.popleft()
         phones_seen = [b for _, boxes in self._phones_seen for b in boxes]
@@ -938,7 +943,8 @@ class DetectionSession:
             emp_id, name = ctx.activity.label(gid)
             cashier = gid in watched and ctx.activity.is_cashier(gid)
             zones = [z.name for z in self._zones if z.contains(t.foot, w, h)]
-            phone_for = self._phone.holding_for(gid, ts) if (self._phone and gid in watched) else None
+            phone_for = (self._phone.holding_for(gid, ts)
+                         if (self._phone and (gid in watched or gid in guessed)) else None)
             still_for = self._idle.still_for(gid, ts) if gid in watched else None
             idle = still_for is not None and still_for >= _IDLE_SHOW_AFTER_SEC
             crop = None
@@ -985,6 +991,9 @@ class DetectionSession:
             elif gid in guessed:
                 n_staff += 1
                 label, color, rec = "Кассир?", COLOR_CASHIER, False
+                if phone_for is not None:
+                    color = COLOR_WARN
+                    label = f"Кассир? · телефон {mmss(phone_for)}"
             else:
                 paid = statuses.get(gid) == "paid"
                 label = f"Посетитель #{gid} · {round(t.conf * 100)}%" + (" · оплатил" if paid else "")

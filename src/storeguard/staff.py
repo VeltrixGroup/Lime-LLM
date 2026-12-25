@@ -89,20 +89,30 @@ SPOT_AFTER_SEC = 30.0
 #: "the cashier's spot" and every customer after them «Кассир» (CAM 02,
 #: 2026-12-25).
 SPOTS_MAX = 3
-#: A spot the cashier used this long in all, over at least SPOT_CONFIRM_VISITS
-#: sittings (person ids), is as sure as a drawn «Место кассира»: whoever
-#: works there is «Кассир», with phone / idle alerts. One person standing
-#: 30 minutes once does not make one. Spots are kept across restarts
-#: (StoreContext saves them), so after a restart the cashier is known in
-#: SPOT_AFTER_SEC, not CASHIER_STAY_SEC.
-SPOT_CONFIRM_SEC = 1800.0
-SPOT_CONFIRM_VISITS = 2
+#: A spot the cashier used this long in all is as sure as a drawn «Место
+#: кассира»: whoever works there is «Кассир», with phone / idle alerts.
+#: Spots are kept across restarts (StoreContext saves them), so after a
+#: restart the cashier is known in SPOT_AFTER_SEC, not CASHIER_STAY_SEC.
+SPOT_CONFIRM_SEC = 1200.0
 #: Only sittings this long count towards that: customers waiting at the
 #: counter (55 s at most at CAM 05) add nothing, however many of them stand
 #: at a spot a customer once taught.
 SITTING_SEC = 300.0
 #: A spot nobody worked at for this long is forgotten (the register moved).
 SPOT_FORGET_SEC = 14 * 86400.0
+#: On an overhead camera the tracker gives the cashier a new id every minute
+#: or two (CAM 05: #1 -> #11 -> #24 -> #26 in 5 min) and from above her looks
+#: are often not alike enough to join them: each new id started her time at
+#: the register from zero, so she was never found. A new id appearing within
+#: this long where someone vanished at their spot (they did not walk away)
+#: carries on their time there, and their sitting.
+HANDOVER_SEC = 60.0
+#: ...if they had kept to that spot at least this long (customers at the
+#: counter stand about a minute, and walk away).
+HANDOVER_MIN_STAY = 90.0
+#: ...and, when both have a look, not clearly someone else (same person
+#: across ids on CAM 05: 0.54-0.74; others mostly 0.1-0.4).
+HANDOVER_MIN_SIM = 0.3
 #: Zone-name prefixes that mark staff-only areas ("служебные зоны").
 STAFF_ZONE_PREFIXES = ("staff", "служ", "склад", "storage", "back", "персонал")
 SHELF_PREFIXES = ("shelf", "полк", "стеллаж")
@@ -145,7 +155,7 @@ class _Spot:
 
     @property
     def confirmed(self) -> bool:
-        return self.used_s >= SPOT_CONFIRM_SEC and self.visits >= SPOT_CONFIRM_VISITS
+        return self.used_s >= SPOT_CONFIRM_SEC
 
 
 class StaffGallery:
@@ -418,12 +428,15 @@ class StoreActivity:
     def observe(self, obs: list[Observation], ts: float) -> None:
         """Feed the people one camera sees in one processed frame."""
         with self._lock:
+            visible = {x.gid for x in obs}
             for o in obs:
                 v = self._visits.get(o.gid)
                 if v is None:
                     v = self._visits[o.gid] = Visit(
                         gid=o.gid, first=ts, last=ts, camera=o.camera, first_pos=o.pos
                     )
+                    if o.auto_cashier and o.pos is not None:
+                        self._take_over(v, o.pos, ts, visible, o.feature)
                     known = self._known.get(o.gid)
                     if known is not None:  # recognised earlier today: still them
                         v.staff_id, v.staff_name, v.by_face = known
@@ -468,7 +481,7 @@ class StoreActivity:
                         v.cashier_sec += dt
                         # The cashier was just here: the same person under a
                         # new id (customers stand across the counter) — no wait.
-                        found = (v.cashier_sec >= SPOT_AFTER_SEC
+                        found = (v.cashier_sec >= SPOT_AFTER_SEC or v.spot_counted
                                  or ts - self._spot_seen.get(o.camera, -1e9) <= REJOIN_SEC)
                     else:
                         found = _stay(v, o.pos, dt) >= CASHIER_STAY_SEC
@@ -555,6 +568,41 @@ class StoreActivity:
 
     def _at_cashier_spot(self, camera: str, pos: tuple[float, float]) -> bool:
         return self._spot_at(camera, pos) is not None
+
+    def _take_over(self, new: Visit, pos: tuple[float, float], ts: float, visible: set[int],
+                   feature: np.ndarray | None = None) -> None:
+        """``new`` appeared where someone vanished at their spot a moment ago:
+        the same person under a new id, so their time there goes on (lock held)."""
+        here = self._spot_at(new.camera, pos)
+        best, best_sec = None, 0.0
+        for old in self._visits.values():
+            if old is new or old.gid in visible or old.camera != new.camera or old.last_pos is None:
+                continue
+            if not 0.0 <= ts - old.last <= HANDOVER_SEC:
+                continue
+            if (feature is not None and old.feature is not None and old.feature.shape == feature.shape
+                    and float(old.feature @ feature) < HANDOVER_MIN_SIM):
+                continue
+            if old.cashier:  # the cashier, mid-sitting at her spot
+                if not old.spot_counted or here is None or self._spot_at(old.camera, old.last_pos) is not here:
+                    continue
+                sec = old.spot_sec
+            else:  # someone keeping to one spot, not found yet
+                a = old.stay_anchor
+                if a is None or old.stay_sec < HANDOVER_MIN_STAY:
+                    continue
+                if (float(np.hypot(old.last_pos[0] - a[0], old.last_pos[1] - a[1])) > STAY_RADIUS
+                        or float(np.hypot(pos[0] - a[0], pos[1] - a[1])) > STAY_RADIUS):
+                    continue  # walked away, or appeared elsewhere
+                sec = old.stay_sec
+            if sec > best_sec:
+                best, best_sec = old, sec
+        if best is None:
+            return
+        if best.cashier:
+            new.spot_counted, new.spot_sec = True, best.spot_sec
+        else:
+            new.stay_anchor, new.stay_sec = best.stay_anchor, best.stay_sec
 
     def _use_spot(self, spot: _Spot, v: Visit, dt: float, ts: float) -> None:
         """The cashier works at ``spot``: count it; once the spot is confirmed

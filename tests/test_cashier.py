@@ -259,11 +259,27 @@ def test_a_camera_without_zones_shows_the_guessed_cashier_without_alerts(monkeyp
         cashier = next((p for p in (got[1] if got else {}).get("people", []) if p["kind"] == "cashier"),
                        None) or cashier
     s.stop()
-    # Shown as a guess, never alerted on: the guess picks whoever stands still
-    # (people waiting outside, by a display), and that is what alerts fire for.
-    assert cashier is not None and cashier["label"] == "Кассир?"
+    # Shown as a guess, her phone on the video (CAM 05, 2026-12-25: on the
+    # phone and shown as nobody), but no alert until her spot is confirmed:
+    # the guess picks whoever stands still (people waiting outside).
+    assert cashier is not None and cashier["label"].startswith("Кассир? · телефон")
     with pytest.raises(queue.Empty):  # phones held, 0.03 s limit: still no alert
         q.get(timeout=0.3)
+
+
+def test_once_her_spot_is_confirmed_the_phone_alert_comes(monkeypatch) -> None:
+    q: queue.Queue = queue.Queue()
+    s, ctx = _session(monkeypatch, phones=True, q=q)
+    s._zones = []
+    ctx.cashier_zone_cameras.clear()
+    monkeypatch.setattr(staff, "CASHIER_AFTER_SEC", 1e9)
+    monkeypatch.setattr(staff, "CASHIER_STAY_SEC", 0.01)
+    monkeypatch.setattr(staff, "SITTING_SEC", 0.01)
+    monkeypatch.setattr(staff, "SPOT_CONFIRM_SEC", 0.1)  # confirmed a few frames in
+    s.start()
+    ev = q.get(timeout=5)[0]
+    s.stop()
+    assert ev.kind == "on_phone" and ev.message.startswith("Кассир в телефоне")
 
 
 def test_once_found_the_cashier_spot_works_like_a_zone() -> None:
@@ -275,7 +291,7 @@ def test_once_found_the_cashier_spot_works_like_a_zone() -> None:
     assert act.is_cashier(1)
     t = _keep(act, 2, 1, t + 1, pos=(0.46, 0.98))  # same person, new id: takes over at once
     assert act.is_cashier(2)
-    t = _keep(act, 5, int(SPOT_AFTER_SEC) - 2, t + 60, pos=(0.47, 0.97))  # back after a break
+    t = _keep(act, 5, int(SPOT_AFTER_SEC) - 2, t + 90, pos=(0.47, 0.97))  # back after a break (> HANDOVER_SEC)
     assert not act.is_cashier(5)
     t = _keep(act, 5, 3, t + 1, pos=(0.47, 0.97))  # ...the spot's own 30 s
     assert act.is_cashier(5)
@@ -331,10 +347,11 @@ def test_a_confirmed_cashier_spot_is_a_real_cashier_after_a_restart(monkeypatch)
     t = 1_000_000.0
     t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, t, pos=(0.3, 0.8))
     assert act.is_cashier(1) and act.is_guessed_cashier(1)  # a guess: no alerts yet
-    t = _keep(act, 1, int(SPOT_CONFIRM_SEC), t + 1, pos=(0.3, 0.8))
-    t = _keep(act, 2, 60, t + 300, pos=(0.31, 0.8))  # after a break, back at the spot
-    assert act.is_cashier(2) and act.is_guessed_cashier(2)  # one sitting so far
-    t = _keep(act, 2, int(SITTING_SEC), t + 1, pos=(0.31, 0.8))  # a second sitting
+    t = _keep(act, 1, int(SPOT_CONFIRM_SEC - CASHIER_STAY_SEC) - 60, t + 1, pos=(0.3, 0.8))
+    assert act.is_guessed_cashier(1)  # a minute short of confirmed
+    t = _keep(act, 1, 61, t + 1, pos=(0.3, 0.8))
+    assert act.is_cashier(1) and not act.is_guessed_cashier(1)
+    t = _keep(act, 2, 40, t + 300, pos=(0.31, 0.8))  # after a break, back at the spot
     assert act.is_cashier(2) and not act.is_guessed_cashier(2)
 
     saved = json.loads(json.dumps(act.export_learned()))  # what StoreContext writes
@@ -400,8 +417,72 @@ def test_customers_at_a_spot_a_customer_taught_never_confirm_it() -> None:
     make it «Кассир» with alerts."""
     act = StoreActivity(StaffGallery())
     t = _keep(act, 1, int(CASHIER_STAY_SEC) + 1, 1_000_000.0, pos=(0.6, 0.4))
-    for gid in range(2, 102):
-        t = _keep(act, gid, 60, t + 30, pos=(0.6, 0.4))
+    t = _keep(act, 1, 3, t + 1, pos=(0.6, 0.1))  # ...and walked off
+    for gid in range(2, 102):  # one after another, each a minute, then off
+        t = _keep(act, gid, 60, t + 2, pos=(0.6, 0.4))
+        t = _keep(act, gid, 3, t + 1, pos=(0.6, 0.1))
     [spot] = act._cashier_spots["CAM 05"]
     assert spot.visits == 1 and not spot.confirmed
     assert act.is_guessed_cashier(101)  # still only a guess: no alerts
+
+
+
+def _sit(act: StoreActivity, gid: int, seconds: int, t0: float, pos=(0.53, 0.99)) -> float:
+    """``_keep`` with a look of their own: from above, unlike the last id."""
+    feat = _unit(100 + gid)
+    for i in range(seconds + 1):
+        act.observe([Observation(gid=gid, pos=pos, feature=feat, auto_cashier=True, camera="CAM 05")], t0 + i)
+    return t0 + seconds
+
+
+def test_a_new_id_where_she_sat_carries_on_her_time(monkeypatch) -> None:
+    """CAM 05, 2026-12-25: the tracker renumbered the cashier every minute or
+    two (#1 -> #11 -> #24 -> #26) and her time at the register started over
+    each time: never found, «Посетитель» with a phone in her hand."""
+    monkeypatch.setattr(staff, "HANDOVER_MIN_SIM", -1.0)  # random test looks: not alike at all
+    act = StoreActivity(StaffGallery())
+    half = int(CASHIER_STAY_SEC / 2)
+    t = _sit(act, 1, half, 1_000_000.0)
+    t = _sit(act, 11, half - 5, t + 40, pos=(0.52, 0.99))  # 40 s unseen: too long to join
+    assert not act.is_cashier(11)
+    t = _sit(act, 11, 10, t + 1, pos=(0.52, 0.99))
+    assert act.is_cashier(11)
+
+
+def test_someone_who_walked_away_hands_nothing_over(monkeypatch) -> None:
+    monkeypatch.setattr(staff, "HANDOVER_MIN_SIM", -1.0)
+    act = StoreActivity(StaffGallery())
+    half = int(CASHIER_STAY_SEC / 2)
+    t = _sit(act, 1, half, 1_000_000.0, pos=(0.6, 0.4))
+    t = _sit(act, 1, 5, t + 1, pos=(0.6, 0.1))  # walked off, then lost
+    t = _sit(act, 2, half + 10, t + 5, pos=(0.6, 0.4))
+    assert not act.is_cashier(2)
+
+
+def test_renumbered_every_90_s_her_spot_still_gets_confirmed(monkeypatch) -> None:
+    """Each id sat less than SITTING_SEC: without the handover none of her
+    time counted and the alerts never came on."""
+    monkeypatch.setattr(staff, "HANDOVER_MIN_SIM", -1.0)
+    act = StoreActivity(StaffGallery())
+    t0 = 1_000_000.0
+    t = _sit(act, 1, int(CASHIER_STAY_SEC) + 1, t0)
+    assert act.is_guessed_cashier(1)
+    gid = 2
+    while t - t0 < SPOT_CONFIRM_SEC + 900:
+        t = _sit(act, gid, 90, t + 40)  # a new id every 90 s, 40 s unseen in between
+        assert act.is_cashier(gid)  # the same person: no 30 s wait
+        gid += 1
+    assert not act.is_guessed_cashier(gid - 1)  # confirmed: «Кассир», alerts on
+
+
+def test_someone_else_at_her_spot_does_not_inherit_it() -> None:
+    """A new id that looks clearly unlike the one who vanished there is a
+    different person (a customer reaching over): no handover."""
+    act = StoreActivity(StaffGallery())
+    half = int(CASHIER_STAY_SEC / 2)
+    t = _sit(act, 1, half, 1_000_000.0)
+    other = -_unit(101)  # the opposite of her look
+    for i in range(half + 10):
+        act.observe([Observation(gid=2, pos=(0.53, 0.99), feature=other, auto_cashier=True,
+                                 camera="CAM 05")], t + 5 + i)
+    assert not act.is_cashier(2)
